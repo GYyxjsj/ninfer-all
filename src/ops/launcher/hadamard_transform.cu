@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 // ninfer::ops - hadamard_transform launcher: one warp per (column, 1024-block), four warps per CTA.
 #include "ops/launcher/hadamard_transform.h"
 
@@ -6,6 +9,8 @@
 #include "ops/kernel/hadamard_transform.cuh"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 
@@ -14,6 +19,22 @@ namespace {
 
 constexpr int kWarpsPerCta = 4;
 
+// A row-covering Prism block (the 9B recipe's 4096) needs the whole row in shared memory, so that
+// path runs one CTA per token with four warps.
+constexpr int kEmbedWholeRowBlock   = 4096;
+constexpr int kEmbedWholeRowThreads = 256;
+
+// The recipe's Prism block size. The artifact metadata does not record it, so the operator sets
+// it; 1024 is the 27B recipe's block and the engine's native layout, 4096 is the 9B recipe's.
+int hadamard_block_size() {
+    static const int value = [] {
+        const char* text = std::getenv("NINFER_HADAMARD_BLOCK");
+        const int parsed = text != nullptr ? std::atoi(text) : 0;
+        return parsed > 0 ? parsed : kHadamardTransformBlock;
+    }();
+    return value;
+}
+
 static_assert(kRmsnormHadamardWidth == kRmsnormHadamardFusedWidth);
 static_assert(kGatedRmsnormHadamardHeadDim == kGatedRmsnormHadamardFusedHeadDim);
 static_assert(kGatedRmsnormHadamardRowsPerCta == kGatedRmsnormHadamardFusedRows);
@@ -21,9 +42,36 @@ static_assert(kGatedRmsnormHadamardRowsPerCta == kGatedRmsnormHadamardFusedRows)
 template <bool SignsAfter>
 void launch(const __nv_bfloat16* x, const __nv_bfloat16* signs, __nv_bfloat16* out,
             std::int64_t items, std::int32_t blocks_per_column, cudaStream_t stream) {
+    if (hadamard_block_size() == kEmbedWholeRowBlock && blocks_per_column % 4 == 0 &&
+        blocks_per_column > 0) {
+        const std::int64_t columns    = items / blocks_per_column;
+        const std::int64_t wide_blocks = blocks_per_column / 4;
+        const std::int64_t wide_items  = columns * wide_blocks;
+        if (wide_items > 0 &&
+            wide_items <= static_cast<std::int64_t>(std::numeric_limits<unsigned>::max())) {
+            hadamard_transform_block_kernel<SignsAfter, kEmbedWholeRowBlock, kEmbedWholeRowThreads>
+                <<<static_cast<unsigned>(wide_items), kEmbedWholeRowThreads, 0, stream>>>(
+                    x, signs, out, wide_items, static_cast<std::int32_t>(wide_blocks));
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
     const std::int64_t ctas = (items + kWarpsPerCta - 1) / kWarpsPerCta;
     if (ctas > std::numeric_limits<unsigned>::max()) {
         throw std::overflow_error("hadamard_transform: grid exceeds the CUDA launch limit");
+    }
+    if (std::getenv("NINFER_TRACE_HADAMARD") != nullptr) {
+        static int reported[64] = {0};
+        const int width         = static_cast<int>(blocks_per_column) * kHadamardTransformBlock;
+        for (int slot = 0; slot < 64; ++slot) {
+            if (reported[slot] == width) { break; }
+            if (reported[slot] == 0) {
+                reported[slot] = width;
+                std::fprintf(stderr, "[hblk] generic-1024 width=%d block=%d\n", width,
+                             hadamard_block_size());
+                break;
+            }
+        }
     }
     hadamard_transform_1024_kernel<SignsAfter, kWarpsPerCta>
         <<<static_cast<unsigned>(ctas), kWarpsPerCta * kWarpSize, 0, stream>>>(x, signs, out, items,
@@ -41,8 +89,24 @@ void silu_mul_hadamard_launch(const Tensor& plane, const Tensor& signs, Tensor& 
     if (items > std::numeric_limits<unsigned>::max()) {
         throw std::overflow_error("silu_mul_hadamard: grid exceeds the CUDA launch limit");
     }
+    if (vector_input == nullptr && hadamard_block_size() == kEmbedWholeRowBlock &&
+        blocks_per_column % 4 == 0) {
+        const std::int64_t wide_blocks = blocks_per_column / 4;
+        const std::int64_t wide_items  = columns * wide_blocks;
+        silu_mul_hadamard_block_kernel<kEmbedWholeRowBlock, kEmbedWholeRowThreads>
+            <<<static_cast<unsigned>(wide_items), kEmbedWholeRowThreads, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(plane.data),
+                static_cast<const __nv_bfloat16*>(signs.data),
+                static_cast<__nv_bfloat16*>(out.data), static_cast<std::int32_t>(wide_blocks));
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const auto q8 = gguf::make_q8_sink(vector_input, width, static_cast<int>(columns), transposed);
     const auto run = [&]<bool Quantize>() {
+        if (std::getenv("NINFER_TRACE_HADAMARD") != nullptr) {
+            std::fprintf(stderr, "[hblk] silu-1024 width=%d block=%d quantize=%d\n", width,
+                         hadamard_block_size(), Quantize ? 1 : 0);
+        }
         silu_mul_hadamard_quarter_kernel<Quantize>
             <<<static_cast<unsigned>(items), kHadamardQuarterWarps * kWarpSize, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(plane.data),
@@ -132,6 +196,19 @@ void sigmoid_mul_hadamard_launch(const Tensor& gate, const Tensor& x, const Tens
         throw std::overflow_error("sigmoid_mul_hadamard: grid exceeds the CUDA launch limit");
     }
     const auto q8 = gguf::make_q8_sink(vector_input, width, static_cast<int>(columns), transposed);
+    if (vector_input == nullptr && hadamard_block_size() == kEmbedWholeRowBlock &&
+        blocks_per_column % 4 == 0) {
+        const std::int64_t wide_blocks = blocks_per_column / 4;
+        const std::int64_t wide_items  = columns * wide_blocks;
+        sigmoid_mul_hadamard_block_kernel<kEmbedWholeRowBlock, kEmbedWholeRowThreads>
+            <<<static_cast<unsigned>(wide_items), kEmbedWholeRowThreads, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(gate.data),
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<const __nv_bfloat16*>(signs.data),
+                static_cast<__nv_bfloat16*>(out.data), static_cast<std::int32_t>(wide_blocks));
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const auto run = [&]<bool Quantize>() {
         sigmoid_mul_hadamard_quarter_kernel<Quantize>
             <<<static_cast<unsigned>(items), kHadamardQuarterWarps * kWarpSize, 0, stream>>>(
@@ -151,6 +228,18 @@ void sigmoid_mul_hadamard_launch(const Tensor& gate, const Tensor& x, const Tens
 void embedding_rotated_t2_launch(const Tensor& ids, const Weight& table, const Tensor& signs,
                                  Tensor& out, cudaStream_t stream) {
     const std::int32_t width = out.ne[0];
+    if (hadamard_block_size() == kEmbedWholeRowBlock && width == kEmbedWholeRowBlock) {
+        const dim3 grid(static_cast<unsigned>(ids.ne[0]), 1);
+        embed_gather_t2_hadamard_block_kernel<kEmbedWholeRowBlock, kEmbedWholeRowThreads>
+            <<<grid, kEmbedWholeRowThreads, 0, stream>>>(
+                static_cast<const std::int32_t*>(ids.data),
+                static_cast<const std::uint8_t*>(table.qdata),
+                static_cast<const __half*>(table.scales),
+                static_cast<const __nv_bfloat16*>(signs.data), static_cast<__nv_bfloat16*>(out.data),
+                width);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const std::int64_t items =
         static_cast<std::int64_t>(ids.ne[0]) * (width / kHadamardTransformBlock);
     const std::int64_t ctas = (items + kWarpsPerCta - 1) / kWarpsPerCta;

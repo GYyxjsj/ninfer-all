@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 #pragma once
 
 // ninfer::ops - producers of a Hadamard-rotated projection input that apply the forward transform
@@ -470,6 +473,145 @@ __launch_bounds__(WarpsPerCta* kWarpSize) __global__
             v[r][j] = __fmul_rn(v[r][j], kHadamardTransformNormalizer) * s[j];
         }
         store_vec(out_block + hadamard_lane_offset(lane, r), hadamard_pack8(v[r]));
+    }
+}
+
+// Whole-row variant of the token gather for recipes whose Prism block spans the full hidden
+// width instead of 1024 columns (the Ternary-Bonsai-2-9B recipe declares
+// `prism.hadamard.block_size = 4096`, the 27B recipe declares 1024). The block lives in shared
+// memory, so all `log2(BlockSize)` butterfly stages cross the whole row and the single sign
+// vector of that width applies once; the 1024-column kernel would instead rotate four
+// independent quarters, which is a different basis.
+template <int BlockSize, int Threads>
+__launch_bounds__(Threads) __global__
+    void embed_gather_t2_hadamard_block_kernel(const std::int32_t* __restrict__ ids,
+                                               const std::uint8_t* __restrict__ codes,
+                                               const __half* __restrict__ scales,
+                                               const __nv_bfloat16* __restrict__ signs,
+                                               __nv_bfloat16* __restrict__ out,
+                                               std::int32_t width) {
+    __shared__ float block[BlockSize];
+    const std::int64_t token      = blockIdx.x;
+    const int block_index         = static_cast<int>(blockIdx.y);
+    const int block_base          = block_index * BlockSize;
+    const std::int64_t row        = ids[token];
+    const std::uint8_t* row_codes = codes + row * (width / 4);
+    const __half* row_scales      = scales + row * (width / 128);
+
+    for (int i = threadIdx.x; i < BlockSize; i += Threads) {
+        const int at        = block_base + i;
+        const unsigned byte = row_codes[at / 4];
+        const float scale   = __half2float(row_scales[at / 128]);
+        const unsigned code = (byte >> (2 * (at & 3))) & 3U;
+        block[i]            = code == 1U ? scale : (code == 3U ? -scale : 0.0f);
+    }
+    __syncthreads();
+
+    for (int h = 1; h < BlockSize; h <<= 1) {
+        for (int p = threadIdx.x; p < BlockSize / 2; p += Threads) {
+            const int j    = (p / h) * (h << 1) + (p & (h - 1));
+            const float a  = block[j];
+            const float b  = block[j + h];
+            block[j]       = a + b;
+            block[j + h]   = a - b;
+        }
+        __syncthreads();
+    }
+
+    const float        inv     = 1.0f / sqrtf(static_cast<float>(BlockSize));
+    __nv_bfloat16* out_row     = out + token * width + block_base;
+    for (int i = threadIdx.x; i < BlockSize; i += Threads) {
+        const float s = __bfloat162float(signs[block_base + i]);
+        out_row[i]    = __float2bfloat16(block[i] * inv * s);
+    }
+}
+
+// Whole-block SwiGLU producer for recipes whose Prism block spans the row segment instead of 1024
+// columns (9B: 4096-column blocks, three per 12288-wide plane). One CTA per (column, BlockSize)
+// item keeps the block in shared memory, so the transform crosses the whole block.
+template <int BlockSize, int Threads>
+__launch_bounds__(Threads) __global__
+    void silu_mul_hadamard_block_kernel(const __nv_bfloat16* __restrict__ plane,
+                                        const __nv_bfloat16* __restrict__ signs,
+                                        __nv_bfloat16* __restrict__ out,
+                                        std::int32_t blocks_per_column) {
+    __shared__ float block[BlockSize];
+    const std::int64_t item   = static_cast<std::int64_t>(blockIdx.x);
+    const std::int64_t column = item / blocks_per_column;
+    const int index           = static_cast<int>(item - column * blocks_per_column);
+    const std::int64_t width  = static_cast<std::int64_t>(blocks_per_column) * BlockSize;
+    const std::int64_t base   = column * width + static_cast<std::int64_t>(index) * BlockSize;
+    const __nv_bfloat16* gate = plane + column * 2 * width;
+    const __nv_bfloat16* up   = gate + width + static_cast<std::int64_t>(index) * BlockSize;
+    const __nv_bfloat16* g0   = gate + static_cast<std::int64_t>(index) * BlockSize;
+
+    const __nv_bfloat16* srow = signs + static_cast<std::int64_t>(index) * BlockSize;
+    for (int i = threadIdx.x; i < BlockSize; i += Threads) {
+        const float g = __bfloat162float(g0[i]);
+        const float u = __bfloat162float(up[i]);
+        const float p = __bfloat162float(__float2bfloat16_rn(silu(g) * u));
+        block[i]      = __fmul_rn(p, __bfloat162float(srow[i]));
+    }
+    __syncthreads();
+
+    for (int h = 1; h < BlockSize; h <<= 1) {
+        for (int p = threadIdx.x; p < BlockSize / 2; p += Threads) {
+            const int j   = (p / h) * (h << 1) + (p & (h - 1));
+            const float a = block[j];
+            const float b = block[j + h];
+            block[j]      = __fadd_rn(a, b);
+            block[j + h]  = __fsub_rn(a, b);
+        }
+        __syncthreads();
+    }
+
+    const float inv           = 1.0f / sqrtf(static_cast<float>(BlockSize));
+    __nv_bfloat16* o          = out + base;
+    for (int i = threadIdx.x; i < BlockSize; i += Threads) {
+        o[i] = __float2bfloat16(__fmul_rn(block[i], inv));
+    }
+}
+
+// Whole-block sigmoid-gate producer: out = H(x * sigmoid(gate)) over a BlockSize-wide block held
+// in shared memory (9B: 4096 columns, the attention output gate).
+template <int BlockSize, int Threads>
+__launch_bounds__(Threads) __global__
+    void sigmoid_mul_hadamard_block_kernel(const __nv_bfloat16* __restrict__ gate,
+                                           const __nv_bfloat16* __restrict__ x,
+                                           const __nv_bfloat16* __restrict__ signs,
+                                           __nv_bfloat16* __restrict__ out,
+                                           std::int32_t blocks_per_column) {
+    __shared__ float block[BlockSize];
+    const std::int64_t item   = static_cast<std::int64_t>(blockIdx.x);
+    const std::int64_t column = item / blocks_per_column;
+    const int index           = static_cast<int>(item - column * blocks_per_column);
+    const std::int64_t width  = static_cast<std::int64_t>(blocks_per_column) * BlockSize;
+    const std::int64_t base   = column * width + static_cast<std::int64_t>(index) * BlockSize;
+
+    const __nv_bfloat16* srow = signs + static_cast<std::int64_t>(index) * BlockSize;
+    for (int i = threadIdx.x; i < BlockSize; i += Threads) {
+        const float g = __bfloat162float(gate[base + i]);
+        const float a = __bfloat162float(x[base + i]);
+        const float p = __bfloat162float(__float2bfloat16_rn(a * sigmoid(g)));
+        block[i]      = __fmul_rn(p, __bfloat162float(srow[i]));
+    }
+    __syncthreads();
+
+    for (int h = 1; h < BlockSize; h <<= 1) {
+        for (int p = threadIdx.x; p < BlockSize / 2; p += Threads) {
+            const int j   = (p / h) * (h << 1) + (p & (h - 1));
+            const float a = block[j];
+            const float b = block[j + h];
+            block[j]      = __fadd_rn(a, b);
+            block[j + h]  = __fsub_rn(a, b);
+        }
+        __syncthreads();
+    }
+
+    const float inv           = 1.0f / sqrtf(static_cast<float>(BlockSize));
+    __nv_bfloat16* o          = out + base;
+    for (int i = threadIdx.x; i < BlockSize; i += Threads) {
+        o[i] = __float2bfloat16(__fmul_rn(block[i], inv));
     }
 }
 

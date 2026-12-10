@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 #include "core/weight.h"
 #include "ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_plan.h"
 
@@ -151,6 +154,11 @@ std::int32_t resident_ctas_35(Bf16GdnGatingScheduleId schedule, std::int32_t sm_
            sm_count;
 }
 
+std::int32_t resident_ctas_9(Bf16GdnGatingScheduleId schedule, std::int32_t sm_count) noexcept {
+    return bf16_gdn_gating_proj_9_mma_resident_ctas_per_sm(cooperative_split_k(schedule)) *
+           sm_count;
+}
+
 // A cooperative launch requires the entire grid to be simultaneously resident. A route whose upper
 // bound exceeds the budget is not merely slow: the driver rejects the launch outright with
 // cudaErrorCooperativeLaunchTooLarge on the first prefill wide enough to reach it. Checking the
@@ -189,6 +197,12 @@ bool is_35(const Bf16GdnGatingProblem& problem) noexcept {
     return problem.heads == 32 && problem.input_rows == 2048;
 }
 
+// Ternary-Bonsai-2-9B: the 35B's 32 heads over hidden 4096. Two 16-row tiles and the same BN64
+// tile, so it takes the 35B's route table and schedules; only its K tiles differ (64 against 32).
+bool is_9(const Bf16GdnGatingProblem& problem) noexcept {
+    return problem.heads == 32 && problem.input_rows == 4096;
+}
+
 bool schedule_uses_mma(Bf16GdnGatingScheduleId schedule) noexcept {
     switch (schedule) {
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit32:
@@ -208,7 +222,7 @@ bool schedule_uses_mma(Bf16GdnGatingScheduleId schedule) noexcept {
 }
 
 std::int32_t mma_tile_cols(const Bf16GdnGatingProblem& problem) noexcept {
-    return is_35(problem) ? 64 : 128;
+    return (is_35(problem) || is_9(problem)) ? 64 : 128;
 }
 
 std::int32_t schedule_split_k(Bf16GdnGatingScheduleId schedule) {
@@ -263,6 +277,13 @@ bool cooperative_35_grid_is_resident(Bf16GdnGatingScheduleId schedule, std::int3
     return cooperative_grid_is_resident(schedule, cols, 64, 2, resident_ctas_35(schedule, sm_count));
 }
 
+// The 9B's shapes are the 35B's (BN64, two row tiles), so the same grid arithmetic; only the CTAs
+// its own compiled kernels hold differ.
+bool cooperative_9_grid_is_resident(Bf16GdnGatingScheduleId schedule, std::int32_t cols,
+                                    std::int32_t sm_count) noexcept {
+    return cooperative_grid_is_resident(schedule, cols, 64, 2, resident_ctas_9(schedule, sm_count));
+}
+
 bool candidate_is_legal(Bf16GdnGatingScheduleId schedule, const Bf16GdnGatingProblem& problem,
                         std::int32_t sm_count) noexcept {
     if (!bf16_gdn_gating_admits(problem)) { return false; }
@@ -298,7 +319,8 @@ bool candidate_is_legal(Bf16GdnGatingScheduleId schedule, const Bf16GdnGatingPro
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit8:
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit4:
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit2:
-        return cooperative_35_grid_is_resident(schedule, problem.cols, sm_count);
+        return is_9(problem) ? cooperative_9_grid_is_resident(schedule, problem.cols, sm_count)
+                             : cooperative_35_grid_is_resident(schedule, problem.cols, sm_count);
     case Bf16GdnGatingScheduleId::GemvPairedRows:
     case Bf16GdnGatingScheduleId::SmallTSplit10:
         return false;
@@ -329,7 +351,10 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
     DeviceSpan scratch{};
     if (plan.workspace_bytes != 0) { scratch = ws.alloc_bytes(plan.workspace_bytes); }
     const auto launch_unsplit = [&] {
-        if (is_35(problem)) {
+        if (is_9(problem)) {
+            bf16_gdn_gating_proj_9_mma_unsplit_launch(plan.token_variant, x, a_weight, b_weight,
+                                                      A_log, dt_bias, g, beta, execution.stream);
+        } else if (is_35(problem)) {
             bf16_gdn_gating_proj_35_mma_unsplit_launch(plan.token_variant, x, a_weight, b_weight,
                                                        A_log, dt_bias, g, beta, execution.stream);
         } else {
@@ -364,17 +389,33 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
                                                execution.stream);
         return;
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit32:
-        finish_cooperative(bf16_gdn_gating_proj_35_mma_split32_launch(
-            plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
-            execution.multiprocessor_count, execution.stream));
+        if (is_9(problem)) {
+            finish_cooperative(bf16_gdn_gating_proj_9_mma_split32_launch(
+                plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
+                execution.multiprocessor_count, execution.stream));
+        } else {
+            finish_cooperative(bf16_gdn_gating_proj_35_mma_split32_launch(
+                plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
+                execution.multiprocessor_count, execution.stream));
+        }
         return;
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit16:
-        finish_cooperative(bf16_gdn_gating_proj_35_mma_split16_launch(
-            plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
-            execution.multiprocessor_count, execution.stream));
+        if (is_9(problem)) {
+            finish_cooperative(bf16_gdn_gating_proj_9_mma_split16_launch(
+                plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
+                execution.multiprocessor_count, execution.stream));
+        } else {
+            finish_cooperative(bf16_gdn_gating_proj_35_mma_split16_launch(
+                plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
+                execution.multiprocessor_count, execution.stream));
+        }
         return;
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit8:
-        if (is_35(problem)) {
+        if (is_9(problem)) {
+            finish_cooperative(bf16_gdn_gating_proj_9_mma_split8_launch(
+                plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
+                execution.multiprocessor_count, execution.stream));
+        } else if (is_35(problem)) {
             finish_cooperative(bf16_gdn_gating_proj_35_mma_split8_launch(
                 plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
                 execution.multiprocessor_count, execution.stream));
@@ -385,7 +426,11 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
         }
         return;
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit4:
-        if (is_35(problem)) {
+        if (is_9(problem)) {
+            finish_cooperative(bf16_gdn_gating_proj_9_mma_split4_launch(
+                plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
+                execution.multiprocessor_count, execution.stream));
+        } else if (is_35(problem)) {
             finish_cooperative(bf16_gdn_gating_proj_35_mma_split4_launch(
                 plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
                 execution.multiprocessor_count, execution.stream));
@@ -396,7 +441,11 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
         }
         return;
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit2:
-        if (is_35(problem)) {
+        if (is_9(problem)) {
+            finish_cooperative(bf16_gdn_gating_proj_9_mma_split2_launch(
+                plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
+                execution.multiprocessor_count, execution.stream));
+        } else if (is_35(problem)) {
             finish_cooperative(bf16_gdn_gating_proj_35_mma_split2_launch(
                 plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
                 execution.multiprocessor_count, execution.stream));
@@ -469,7 +518,7 @@ const char* bf16_gdn_norm_gating_schedule_name(Bf16GdnNormGatingScheduleId sched
 
 bool bf16_gdn_gating_admits(const Bf16GdnGatingProblem& problem) noexcept {
     if (problem.cols < 1) { return false; }
-    return is_27(problem) || is_35(problem);
+    return is_27(problem) || is_35(problem) || is_9(problem);
 }
 
 Bf16GdnGatingPlan bf16_gdn_gating_resolve_candidate(Bf16GdnGatingScheduleId schedule,

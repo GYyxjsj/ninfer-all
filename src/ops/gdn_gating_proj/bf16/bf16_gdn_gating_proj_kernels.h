@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 #pragma once
 
 #include "core/weight.h"
@@ -43,6 +46,11 @@ void bf16_gdn_gating_proj_small_t_split10_launch(const Tensor& x, const Weight& 
 // for a split no route launches or when the device cannot be queried.
 [[nodiscard]] std::int32_t
 bf16_gdn_gating_proj_mma_resident_ctas_per_sm(bool geometry35, std::int32_t split_k) noexcept;
+
+// The same for Ternary-Bonsai-2-9B's geometry (32 heads, hidden 4096): its own compiled kernels,
+// so its own occupancy.
+[[nodiscard]] std::int32_t
+bf16_gdn_gating_proj_9_mma_resident_ctas_per_sm(std::int32_t split_k) noexcept;
 
 // Cooperative launchers return false without submitting work only when the selected device cannot
 // make one complete token tile resident. The Op wrapper owns the non-cooperative fallback.
@@ -95,5 +103,32 @@ void bf16_gdn_gating_proj_35_mma_unsplit_launch(Bf16GdnGatingTokenVariant varian
                                                 const Weight& a_weight, const Weight& b_weight,
                                                 const Tensor& A_log, const Tensor& dt_bias,
                                                 Tensor& g, Tensor& beta, cudaStream_t stream);
+
+// Ternary-Bonsai-2-9B: the 35B's BN64 schedules at hidden 4096. Same grid and residency as the
+// 35B's, a wider K loop.
+[[nodiscard]] bool bf16_gdn_gating_proj_9_mma_split32_launch(
+    Bf16GdnGatingTokenVariant variant, const Tensor& x, const Weight& a_weight,
+    const Weight& b_weight, const Tensor& A_log, const Tensor& dt_bias, void* workspace, Tensor& g,
+    Tensor& beta, std::int32_t multiprocessor_count, cudaStream_t stream);
+[[nodiscard]] bool bf16_gdn_gating_proj_9_mma_split16_launch(
+    Bf16GdnGatingTokenVariant variant, const Tensor& x, const Weight& a_weight,
+    const Weight& b_weight, const Tensor& A_log, const Tensor& dt_bias, void* workspace, Tensor& g,
+    Tensor& beta, std::int32_t multiprocessor_count, cudaStream_t stream);
+[[nodiscard]] bool bf16_gdn_gating_proj_9_mma_split8_launch(
+    Bf16GdnGatingTokenVariant variant, const Tensor& x, const Weight& a_weight,
+    const Weight& b_weight, const Tensor& A_log, const Tensor& dt_bias, void* workspace, Tensor& g,
+    Tensor& beta, std::int32_t multiprocessor_count, cudaStream_t stream);
+[[nodiscard]] bool bf16_gdn_gating_proj_9_mma_split4_launch(
+    Bf16GdnGatingTokenVariant variant, const Tensor& x, const Weight& a_weight,
+    const Weight& b_weight, const Tensor& A_log, const Tensor& dt_bias, void* workspace, Tensor& g,
+    Tensor& beta, std::int32_t multiprocessor_count, cudaStream_t stream);
+[[nodiscard]] bool bf16_gdn_gating_proj_9_mma_split2_launch(
+    Bf16GdnGatingTokenVariant variant, const Tensor& x, const Weight& a_weight,
+    const Weight& b_weight, const Tensor& A_log, const Tensor& dt_bias, void* workspace, Tensor& g,
+    Tensor& beta, std::int32_t multiprocessor_count, cudaStream_t stream);
+void bf16_gdn_gating_proj_9_mma_unsplit_launch(Bf16GdnGatingTokenVariant variant, const Tensor& x,
+                                               const Weight& a_weight, const Weight& b_weight,
+                                               const Tensor& A_log, const Tensor& dt_bias,
+                                               Tensor& g, Tensor& beta, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

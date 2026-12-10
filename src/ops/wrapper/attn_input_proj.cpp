@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 #include "core/qtype.h"
 #include "core/weight.h"
 #include "core/weight_view.h"
@@ -50,7 +53,8 @@ void require_matrix(const Tensor& tensor, std::int32_t rows, std::int32_t cols, 
     }
 }
 
-void require_rowsplit(const Weight& weight, QType qtype, std::int32_t rows, const char* label) {
+void require_rowsplit(const Weight& weight, QType qtype, std::int32_t rows,
+                      std::int32_t input_rows, const char* label) {
     const bool no_high   = weight.qhigh == nullptr && weight.high_plane_bytes == 0;
     const bool q4_planes = qtype != QType::Q4_G64_FP16 || no_high;
     const bool t2_planes = qtype != QType::T2_G128_FP16 || no_high;
@@ -61,9 +65,9 @@ void require_rowsplit(const Weight& weight, QType qtype, std::int32_t rows, cons
     if (weight.qtype != qtype || !is_row_split(weight.layout) ||
         weight.scale_dtype != DType::FP16 ||
         weight.group_size != static_cast<std::uint32_t>(group) || weight.group != group ||
-        !t2_planes || weight.ndim != 2 || weight.n != rows || weight.k != 5120 ||
-        weight.shape[0] != rows || weight.shape[1] != 5120 || weight.padded_shape[0] != rows ||
-        weight.padded_shape[1] != 5120 || !q4_planes || !q5_planes ||
+        !t2_planes || weight.ndim != 2 || weight.n != rows || weight.k != input_rows ||
+        weight.shape[0] != rows || weight.shape[1] != input_rows || weight.padded_shape[0] != rows ||
+        weight.padded_shape[1] != input_rows || !q4_planes || !q5_planes ||
         !aligned_to(weight.qdata, 16) || !aligned_to(weight.scales, 4) ||
         (qtype == QType::Q5_G64_FP16 && !aligned_to(weight.qhigh, 16))) {
         throw std::invalid_argument(std::string("attn_input_proj: invalid ") + label);
@@ -335,8 +339,10 @@ void require_split_profile(const Tensor& x, const Weight& query_key_weight,
     require_matrix(gate, kQRows, cols, "gate");
     require_matrix(k, kKvRows, cols, "k");
     require_matrix(v, kKvRows, cols, "v");
-    require_rowsplit(query_key_weight, QType::Q4_G64_FP16, kQRows + kKvRows, "query/key weight");
-    require_rowsplit(gate_value_weight, QType::Q5_G64_FP16, kQRows + kKvRows, "gate/value weight");
+    require_rowsplit(query_key_weight, QType::Q4_G64_FP16, kQRows + kKvRows, 5120,
+                     "query/key weight");
+    require_rowsplit(gate_value_weight, QType::Q5_G64_FP16, kQRows + kKvRows, 5120,
+                     "gate/value weight");
 }
 
 // Ternary pair: both parents are T2 (q/k rows [0,6144)/[6144,7168), gate/v likewise). The integer
@@ -350,16 +356,25 @@ bool t2_pair_project(const Tensor& x, const Weight& query_key_weight,
         throw std::invalid_argument("attn_input_proj: the two parents must share the T2 format");
     }
     if (!qk) { return false; }
-    constexpr std::int32_t kQRows  = 6144;
-    constexpr std::int32_t kKvRows = 1024;
-    const std::int32_t cols        = x.ne[1];
-    require_matrix(x, 5120, cols, "x");
+    // The split is the call's geometry, not a model constant: q and gate hold what the caller
+    // passes and k and v the rest. 27B is 6144 + 1024 over hidden 5120; Ternary-Bonsai-2-9B is
+    // 4096 + 1024 over hidden 4096.
+    const std::int32_t kQRows  = q.ne[0];
+    const std::int32_t kKvRows = k.ne[0];
+    const std::int32_t cols    = x.ne[1];
+    if (kQRows <= 0 || kKvRows <= 0 || kQRows + kKvRows != query_key_weight.n ||
+        gate_value_weight.n != query_key_weight.n) {
+        throw std::invalid_argument("attn_input_proj: the T2 pair's rows do not match its parents");
+    }
+    require_matrix(x, query_key_weight.k, cols, "x");
     require_matrix(q, kQRows, cols, "q");
     require_matrix(gate, kQRows, cols, "gate");
     require_matrix(k, kKvRows, cols, "k");
     require_matrix(v, kKvRows, cols, "v");
-    require_rowsplit(query_key_weight, QType::T2_G128_FP16, kQRows + kKvRows, "query/key weight");
-    require_rowsplit(gate_value_weight, QType::T2_G128_FP16, kQRows + kKvRows, "gate/value weight");
+    require_rowsplit(query_key_weight, QType::T2_G128_FP16, kQRows + kKvRows, query_key_weight.k,
+                     "query/key weight");
+    require_rowsplit(gate_value_weight, QType::T2_G128_FP16, kQRows + kKvRows,
+                     gate_value_weight.k, "gate/value weight");
     if (workspace != nullptr && detail::sm70::covers(query_key_weight, cols) &&
         detail::sm70::covers(gate_value_weight, cols)) {
         sm70_split(x, query_key_weight, {&q, &k}, &gate_value_weight, {&gate, &v}, policy,
@@ -442,12 +457,18 @@ std::size_t split_route_bytes(QType query_key_qtype, std::int32_t query_key_rows
                               std::int32_t input_rows, LinearPolicy policy, std::int32_t min_tokens,
                               std::int32_t max_tokens) {
     if (query_key_qtype == QType::T2_G128_FP16 || gate_value_qtype == QType::T2_G128_FP16) {
-        if (query_key_qtype != gate_value_qtype || query_key_rows != 7168 ||
-            gate_value_rows != 7168 || input_rows != 5120) {
+        // The registered T2 pairs: the 27B (7168 = 6144 q + 1024 kv over hidden 5120) and
+        // Ternary-Bonsai-2-9B (5120 = 4096 q + 1024 kv over hidden 4096). Both keep four KV heads
+        // of head_dim 256, so kv is 1024 rows and q takes the rest.
+        const bool registered_pair =
+            query_key_qtype == gate_value_qtype && gate_value_rows == query_key_rows &&
+            ((query_key_rows == 7168 && input_rows == 5120) ||
+             (query_key_rows == 5120 && input_rows == 4096));
+        if (!registered_pair) {
             throw std::invalid_argument("attn_input_proj workspace: unregistered T2 pair");
         }
         std::size_t bytes = 0;
-        for (const std::int32_t rows : {6144, 1024}) {
+        for (const std::int32_t rows : {query_key_rows - 1024, 1024}) {
             bytes = std::max(bytes,
                              linear_workspace_capacity_bytes(QType::T2_G128_FP16, rows, input_rows,
                                                              policy, min_tokens, max_tokens));
@@ -512,8 +533,10 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_weight,
     require_matrix(gate, kQRows, cols, "gate");
     require_matrix(k, kKvRows, cols, "k");
     require_matrix(v, kKvRows, cols, "v");
-    require_rowsplit(query_key_weight, QType::Q4_G64_FP16, kQRows + kKvRows, "query/key weight");
-    require_rowsplit(gate_value_weight, QType::Q5_G64_FP16, kQRows + kKvRows, "gate/value weight");
+    require_rowsplit(query_key_weight, QType::Q4_G64_FP16, kQRows + kKvRows, 5120,
+                     "query/key weight");
+    require_rowsplit(gate_value_weight, QType::Q5_G64_FP16, kQRows + kKvRows, 5120,
+                     "gate/value weight");
 
     detail::q4_q5_attn_input_dispatch(x, query_key_weight, gate_value_weight, q, gate, k, v,
                                       stream);

@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/execution/text.h"
 #include "models/qwen3_5/execution/expert_read_ahead.h"
@@ -54,10 +57,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #include <utility>
 #include <vector>
 
@@ -2607,6 +2614,106 @@ GdnReplayRecordLayer TextContext::replay_layer(std::uint32_t layer, std::int32_t
                                                         batch, width);
 }
 
+// NINFER_TRACE_HIDDEN=1 prints the residual stream's scale at each layer entry. A layer whose
+// scale leaves the stream's band, or that turns any element non-finite, is the one to look at.
+// The readback is synchronous, so it is skipped while a graph is being captured or replayed; set
+// the variable to debug a normal run, not to measure one.
+void trace_residual(const char* tag, std::int32_t layer, const Tensor& x, cudaStream_t stream) {
+    static const bool enabled = std::getenv("NINFER_TRACE_HIDDEN") != nullptr;
+    if (!enabled || x.data == nullptr || x.dtype != DType::BF16 || x.ne[0] <= 0 || x.ne[1] <= 0) {
+        return;
+    }
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    (void)cudaStreamIsCapturing(stream, &capture);
+    if (capture != cudaStreamCaptureStatusNone) { return; }
+    const std::int32_t rows    = x.ne[0];
+    const std::int32_t columns = x.ne[1];
+    const std::size_t count    = static_cast<std::size_t>(rows) * static_cast<std::size_t>(columns);
+    std::vector<std::uint16_t> host(count);
+    cudaError_t status = cudaMemcpyAsync(host.data(), x.data, count * sizeof(std::uint16_t),
+                                         cudaMemcpyDeviceToHost, stream);
+    if (status == cudaSuccess) { status = cudaStreamSynchronize(stream); }
+    if (status != cudaSuccess) {
+        std::printf("  [trace] %-10s L%-3d readback failed: %s\n", tag, layer,
+                    cudaGetErrorString(status));
+        std::fflush(stdout);
+        return;
+    }
+    // The last column is the newest token. bf16 shares the f32 exponent, so widening is a shift.
+    std::size_t bad = 0;
+    double sum = 0, peak = 0;
+    float first[4] = {0, 0, 0, 0};
+    for (std::int32_t row = 0; row < rows; ++row) {
+        const std::uint16_t bits = host[static_cast<std::size_t>(row) * columns + (columns - 1)];
+        std::uint32_t wide       = static_cast<std::uint32_t>(bits) << 16;
+        float value              = 0;
+        std::memcpy(&value, &wide, sizeof(value));
+        if (row < 4) { first[row] = value; }
+        if (!std::isfinite(value)) {
+            ++bad;
+            continue;
+        }
+        sum += static_cast<double>(value) * value;
+        peak = std::max(peak, std::abs(static_cast<double>(value)));
+    }
+    std::printf("  [trace] %-10s L%-3d %dx%d peak %.4g rms %.4g bad %zu | %.4g %.4g %.4g %.4g\n", tag,
+                layer, rows, columns, peak, std::sqrt(sum / rows), bad, first[0], first[1],
+                first[2], first[3]);
+    std::fflush(stdout);
+}
+
+// The head's output for the one sampled column: the top eight logits and their ids. A correct run
+// puts plausible words at the top; a scrambled head shows a flat spread of arbitrary ids.
+void trace_logits(const Tensor& logits, std::int32_t rows, std::int32_t columns,
+                  cudaStream_t stream) {
+    static const bool enabled = std::getenv("NINFER_TRACE_HIDDEN") != nullptr;
+    if (!enabled || logits.data == nullptr || rows <= 0 || columns != 1) { return; }
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    (void)cudaStreamIsCapturing(stream, &capture);
+    if (capture != cudaStreamCaptureStatusNone) { return; }
+    std::vector<float> values(static_cast<std::size_t>(rows));
+    cudaError_t status = cudaSuccess;
+    if (logits.dtype == DType::FP32) {
+        status = cudaMemcpyAsync(values.data(), logits.data, values.size() * sizeof(float),
+                                 cudaMemcpyDeviceToHost, stream);
+    } else if (logits.dtype == DType::BF16) {
+        std::vector<std::uint16_t> bits(values.size());
+        status = cudaMemcpyAsync(bits.data(), logits.data, bits.size() * sizeof(std::uint16_t),
+                                 cudaMemcpyDeviceToHost, stream);
+        if (status == cudaSuccess) { status = cudaStreamSynchronize(stream); }
+        if (status != cudaSuccess) { return; }
+        for (std::size_t i = 0; i < bits.size(); ++i) {
+            const std::uint32_t wide = static_cast<std::uint32_t>(bits[i]) << 16;
+            std::memcpy(&values[i], &wide, sizeof(float));
+        }
+    } else {
+        return;
+    }
+    if (status == cudaSuccess) { status = cudaStreamSynchronize(stream); }
+    if (status != cudaSuccess) { return; }
+    std::vector<std::size_t> order(values.size());
+    for (std::size_t i = 0; i < order.size(); ++i) { order[i] = i; }
+    const std::size_t shown = std::min<std::size_t>(8, order.size());
+    std::partial_sort(order.begin(), order.begin() + shown, order.end(),
+                      [&](std::size_t a, std::size_t b) { return values[a] > values[b]; });
+    double mean = 0;
+    std::size_t bad = 0;
+    for (const float value : values) {
+        if (!std::isfinite(value)) {
+            ++bad;
+        } else {
+            mean += value;
+        }
+    }
+    mean /= static_cast<double>(values.size());
+    std::printf("  [logits] %d rows mean %.4g bad %zu |", rows, mean, bad);
+    for (std::size_t k = 0; k < shown; ++k) {
+        std::printf(" %zu:%.4g", order[k], values[order[k]]);
+    }
+    std::printf("\n");
+    std::fflush(stdout);
+}
+
 // The layers of one stage, in order. On one device this is the whole model.
 template <class Tap>
 void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& tap) {
@@ -2654,6 +2761,7 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
                                    ctx_.stream));
     };
     for (std::uint32_t layer = parameters_.text.stage_begin[stage]; layer < end; ++layer) {
+        trace_residual("layer-in", static_cast<std::int32_t>(layer), x, ctx_.stream);
         const auto& block  = parameters_.text.layers[layer];
         if (weight_ahead != nullptr) { weight_ahead->launch(block.read_ahead, ctx_.stream); }
         const LoopVisitParameters* const visit = loop != nullptr ? &loop->visits[layer] : nullptr;
@@ -3731,7 +3839,9 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             if (is_last) {
                 Tensor last_xf = xf.slice(1, len - 1, 1);
                 Tensor logits  = matrix_window(io_.logits, 1);
+                trace_residual("final-norm", -1, last_xf, s);
                 project(last_xf, *lm_head_, logits, work_, s);
+                trace_logits(logits, io_.logits.ne[0], 1, s);
                 // The token's logprob records, gathered before sampling adds it to the penalty
                 // counts; a device no-op unless the request asked for them.
                 if (sampling_config_ != nullptr && io_.logprob_active.data != nullptr) {
@@ -4036,7 +4146,9 @@ PrefillChunkResult TextContext::prefill_final_batch(std::span<const PrefillSegme
         const std::int32_t physical_rows = io_.logits.ne[0];
         const auto token_domain = dimension(parameters_.model.resources().public_token_count);
         Tensor logits           = work_.alloc(io_.logits.dtype, {physical_rows, outputs});
+        trace_residual("final-norm", -1, last, s);
         project(last, *lm_head_, logits, work_, s);
+        trace_logits(logits, physical_rows, outputs, s);
 
         // The logprob gather reads one contiguous sampling record per row.
         const DeviceSpan configs_span =

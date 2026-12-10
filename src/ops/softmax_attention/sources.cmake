@@ -1,3 +1,6 @@
+# Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+# Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+# Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/causal_softmax_attention.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/small_t.cpp"
@@ -48,6 +51,14 @@ set(_ninfer_small_t_i8_h24_rows3
 set(_ninfer_small_t_i8_h16_rows1 W8C2K32)
 set(_ninfer_small_t_i8_h16_rows2 W8C2K32 W16C1K32)
 set(_ninfer_small_t_i8_h16_rows3 W6C2K32 W12C1K32 W12C1K64D W24C1K32)
+# Ternary-Bonsai-2-9B (16 query heads over four KV heads). small_t_i8_tier_built gives every
+# geometry whose group is not six the group-of-eight tiers of the lists above, and kSmallTWidest
+# gives it the same six query widths, so its units cover the same tiers; only the type differs.
+# Six widths over four query heads per KV head reach two row tiles, so the third list is unused;
+# it stays listed so that a change of either rule above fails here rather than at link time.
+set(_ninfer_small_t_i8_h16kv4_rows1 W8C2K32)
+set(_ninfer_small_t_i8_h16kv4_rows2 W8C2K32 W16C1K32)
+set(_ninfer_small_t_i8_h16kv4_rows3 W6C2K32 W12C1K32 W12C1K64D W24C1K32)
 set(_ninfer_small_t_i8_sources "")
 set(_ninfer_small_t_i8_sm60_sources "")
 set(_ninfer_small_t_i8_sm70_sources "")
@@ -96,14 +107,20 @@ if(NINFER_ARCH_TURING OR NINFER_ARCH_AMPERE OR NINFER_ARCH_BLACKWELL)
 else()
   set(_ninfer_small_t_post_volta OFF)
 endif()
-foreach(_ninfer_small_t_geometry IN ITEMS h24 h16)
+foreach(_ninfer_small_t_geometry IN ITEMS h24 h16 h16kv4)
   if(_ninfer_small_t_geometry STREQUAL h24)
     set(_ninfer_small_t_type CausalD256H24Kv4)
     set(_ninfer_small_t_group 6)
     set(_ninfer_small_t_widest 8)
-  else()
+  elseif(_ninfer_small_t_geometry STREQUAL h16)
     set(_ninfer_small_t_type CausalD256H16Kv2)
     set(_ninfer_small_t_group 8)
+    set(_ninfer_small_t_widest 6)
+  else()
+    # Ternary-Bonsai-2-9B: sixteen query heads over four KV heads, the same sixteen query heads as
+    # the 35B geometry and twice its KV heads (geometry.cuh tells them apart by kv_heads alone).
+    set(_ninfer_small_t_type CausalD256H16Kv4)
+    set(_ninfer_small_t_group 4)
     set(_ninfer_small_t_widest 6)
   endif()
   # The prompt kernels of one geometry and block-table form share a unit: the fast INT8-family

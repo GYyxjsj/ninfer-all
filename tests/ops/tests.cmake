@@ -1,3 +1,6 @@
+# Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+# Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+# Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 set(ninfer_op_tests
   add_bias
   gelu
@@ -31,7 +34,6 @@ set(ninfer_op_tests
   embedding
   argmax
   gdn_gating
-  gdn_gating_proj
   rope
   vision_pos_embed
   sampling
@@ -50,6 +52,12 @@ foreach(op IN LISTS ninfer_op_tests)
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"
     LIBRARIES ninfer_ops)
 endforeach()
+
+# Kept out of the bundle so it can be built on its own while a new geometry is under test.
+ninfer_add_op_test(ninfer_gdn_gating_proj_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gdn_gating_proj.cpp"
+  LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_q8_1_value_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_1_value.cu"
@@ -250,6 +258,7 @@ ninfer_add_op_test(ninfer_attn_input_proj_fused_rmsnorm_test
 set_tests_properties(ninfer_attn_input_proj_fused_rmsnorm_test PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_op_test(ninfer_gdn_input_proj_test
+  STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gdn_input_proj.cpp"
   LIBRARIES ninfer_ops)
 

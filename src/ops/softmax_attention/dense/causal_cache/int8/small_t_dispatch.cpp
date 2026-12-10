@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 // ninfer::ops::detail - host routing of the INT8-family small-T partial launch: its device-profile
 // key, the tier each launch takes and the launch of that tier's unit (int8/small_t_launch.h). An
 // edit of the routing compiles this unit alone; the kernels compile in the generated tier units.
@@ -61,9 +64,9 @@ std::optional<SmallTI8Tier> small_t_i8_routed_tier(std::int32_t group_size,
     return std::nullopt;
 }
 
-SmallTI8Tier small_t_i8_select_tier(std::int32_t group_size, std::int32_t model_q_heads,
-                                    std::int32_t width, KvCacheStorage storage,
-                                    CausalKeyPartition partition, std::int32_t window) {
+SmallTI8Tier small_t_i8_profile_tier(std::int32_t group_size, std::int32_t model_q_heads,
+                                     std::int32_t width, KvCacheStorage storage,
+                                     CausalKeyPartition partition, std::int32_t window) {
     using enum SmallTI8Tier;
     const int rows = small_t_i8_row_tiles(group_size, width);
     if (partition.segmented()) {
@@ -105,6 +108,36 @@ SmallTI8Tier small_t_i8_select_tier(std::int32_t group_size, std::int32_t model_
     }
     if (width == 4) { return window <= 1029 ? W16C1K32 : W8C2K32; }
     return W8C2K32;
+}
+
+// The first tier small_t_i8_tier_built lists for the geometry's row tiles: the one every build
+// compiles a unit for, and the fallback the reduction below takes.
+[[nodiscard]] SmallTI8Tier small_t_i8_first_built_tier(std::int32_t group_size, std::int32_t rows,
+                                                       SmallTI8Tier fallback) {
+    for (int index = 0; index <= kSmallTI8TiledTiers; ++index) {
+        const auto tier = static_cast<SmallTI8Tier>(index);
+        if (small_t_i8_tier_built(group_size, rows, tier)) { return tier; }
+    }
+    return fallback;
+}
+
+// The tier a launch takes. The width-to-tier table of small_t_i8_profile_tier reads widths as the
+// group-of-eight geometry's, the groups the device profiles measure (six and eight query heads per
+// KV head). A group of four, the 9B H16Kv4 geometry, takes the group-of-eight tiers of
+// small_t_i8_tier_built but reaches them through fewer row tiles: at width 4 it has one, where the
+// table names W16C1K32, and at widths 5 and 6 it has two, where it names W24C1K32 or W12C1K32.
+// Those tiers have no unit for those tiles, and for_each_built_tier then skips every tier and
+// starts no kernel at all, leaving the partials unwritten: so the choice is reduced to one the
+// geometry has. For groups of six and eight the table already names a built tier and this keeps it.
+SmallTI8Tier small_t_i8_select_tier(std::int32_t group_size, std::int32_t model_q_heads,
+                                    std::int32_t width, KvCacheStorage storage,
+                                    CausalKeyPartition partition, std::int32_t window) {
+    const SmallTI8Tier tier =
+        small_t_i8_profile_tier(group_size, model_q_heads, width, storage, partition, window);
+    const int rows = small_t_i8_row_tiles(group_size, width);
+    return small_t_i8_tier_built(group_size, rows, tier)
+               ? tier
+               : small_t_i8_first_built_tier(group_size, rows, tier);
 }
 
 namespace {
@@ -227,6 +260,9 @@ NINFER_SMALL_T_I8_DISPATCH(CausalD256H24Kv4, CausalAppendInput)
 NINFER_SMALL_T_I8_DISPATCH(CausalD256H24Kv4, CausalCachedInput)
 NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv2, CausalAppendInput)
 NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv2, CausalCachedInput)
+// Ternary-Bonsai-2-9B: 16Q/4KV group-4 geometry (optional int8 KV-cache path).
+NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv4, CausalAppendInput)
+NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv4, CausalCachedInput)
 #undef NINFER_SMALL_T_I8_DISPATCH
 
 } // namespace ninfer::ops::detail

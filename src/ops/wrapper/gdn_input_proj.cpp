@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 #include "core/weight.h"
 #include "core/weight_view.h"
 #include "ninfer/ops/gdn_input_proj.h"
@@ -266,7 +269,8 @@ void require_record_capacity_domain(std::int32_t batch_size, std::int32_t min_wi
     }
 }
 
-void require_rowsplit(const Weight& weight, QType qtype, std::int32_t rows, const char* label) {
+void require_rowsplit(const Weight& weight, QType qtype, std::int32_t rows,
+                      std::int32_t input_rows, const char* label) {
     const bool no_high   = weight.qhigh == nullptr && weight.high_plane_bytes == 0;
     const bool q4_planes = qtype != QType::Q4_G64_FP16 || no_high;
     const bool t2_planes = qtype != QType::T2_G128_FP16 || no_high;
@@ -277,9 +281,9 @@ void require_rowsplit(const Weight& weight, QType qtype, std::int32_t rows, cons
     if (weight.qtype != qtype || !is_row_split(weight.layout) ||
         weight.scale_dtype != DType::FP16 ||
         weight.group_size != static_cast<std::uint32_t>(group) || weight.group != group ||
-        !t2_planes || weight.ndim != 2 || weight.n != rows || weight.k != 5120 ||
-        weight.shape[0] != rows || weight.shape[1] != 5120 || weight.padded_shape[0] != rows ||
-        weight.padded_shape[1] != 5120 || !q4_planes || !q5_planes ||
+        !t2_planes || weight.ndim != 2 || weight.n != rows || weight.k != input_rows ||
+        weight.shape[0] != rows || weight.shape[1] != input_rows || weight.padded_shape[0] != rows ||
+        weight.padded_shape[1] != input_rows || !q4_planes || !q5_planes ||
         !aligned_to(weight.qdata, 16) || !aligned_to(weight.scales, 4) ||
         (qtype == QType::Q5_G64_FP16 && !aligned_to(weight.qhigh, 16))) {
         throw std::invalid_argument(std::string("gdn_input_proj: invalid ") + label);
@@ -852,8 +856,8 @@ void require_split_profile(const Tensor& x, const Weight& qk_weight, const Weigh
     require_matrix(x, kHidden, cols, "x");
     require_matrix(qkv, kQkvRows, cols, "qkv");
     require_matrix(z, kZRows, cols, "z");
-    require_rowsplit(qk_weight, QType::Q4_G64_FP16, kQkRows, "qk weight");
-    require_rowsplit(value_z_weight, QType::Q5_G64_FP16, kParentRows, "value/z weight");
+    require_rowsplit(qk_weight, QType::Q4_G64_FP16, kQkRows, 5120, "qk weight");
+    require_rowsplit(value_z_weight, QType::Q5_G64_FP16, kParentRows, 5120, "value/z weight");
 }
 
 bool t2_two_parent(const Weight& qk_weight, const Weight& value_z_weight) {
@@ -871,17 +875,25 @@ bool t2_two_parent(const Weight& qk_weight, const Weight& value_z_weight) {
 void t2_two_parent_project(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
                            Tensor& qkv, Tensor& z, LinearPolicy policy, WorkspaceArena& workspace,
                            cudaStream_t stream) {
-    constexpr std::int32_t kQkRows    = 4096;
-    constexpr std::int32_t kValueRows = 6144;
-    constexpr std::int32_t kZRows     = 6144;
-    constexpr std::int32_t kQkvRows   = kQkRows + kValueRows;
-    constexpr std::size_t kBytes      = 2;
-    const std::int32_t cols           = x.ne[1];
-    require_matrix(x, 5120, cols, "x");
+    // The row split is the call's geometry, not a model constant: q/k head the qkv plane, and
+    // value, which fills the rest of it, plus z share the value/z parent. 27B is 4096/6144/6144
+    // over hidden 5120; Ternary-Bonsai-2-9B 4096/4096/4096 over hidden 4096.
+    const std::int32_t kQkRows    = qk_weight.n;
+    const std::int32_t kZRows     = z.ne[0];
+    const std::int32_t kQkvRows   = qkv.ne[0];
+    const std::int32_t kValueRows = kQkvRows - kQkRows;
+    const std::size_t kBytes      = 2;
+    const std::int32_t cols       = x.ne[1];
+    if (kQkRows <= 0 || kZRows <= 0 || kValueRows <= 0 ||
+        value_z_weight.n != kValueRows + kZRows) {
+        throw std::invalid_argument("gdn_input_proj: the T2 pair's rows do not match its planes");
+    }
+    require_matrix(x, qk_weight.k, cols, "x");
     require_matrix(qkv, kQkvRows, cols, "qkv");
     require_matrix(z, kZRows, cols, "z");
-    require_rowsplit(qk_weight, QType::T2_G128_FP16, kQkRows, "qk weight");
-    require_rowsplit(value_z_weight, QType::T2_G128_FP16, kValueRows + kZRows, "value/z weight");
+    require_rowsplit(qk_weight, QType::T2_G128_FP16, kQkRows, qk_weight.k, "qk weight");
+    require_rowsplit(value_z_weight, QType::T2_G128_FP16, kValueRows + kZRows,
+                     value_z_weight.k, "value/z weight");
     if (sm70_takes(x, qk_weight, &value_z_weight)) {
         sm70_project_gdn(x, qk_weight, &value_z_weight, qkv, z, policy, workspace, stream);
         return;
@@ -914,20 +926,23 @@ void t2_two_parent_project(const Tensor& x, const Weight& qk_weight, const Weigh
 // Transient storage of t2_two_parent_project over each width in [min_columns, max_columns]: the
 // integer route's activation planes where it takes the width, otherwise the q/k and value planes of
 // the A16 route (whose T2 linears take no workspace).
-std::size_t t2_two_parent_projection_bytes(std::int32_t min_columns, std::int32_t max_columns,
+std::size_t t2_two_parent_projection_bytes(std::int32_t input_rows, std::int32_t qk_rows,
+                                           std::int32_t value_rows, std::int32_t min_columns,
+                                           std::int32_t max_columns,
                                            LinearPolicy policy = LinearPolicy::A16Only) {
     // sm_70 projects both parents through its own routes at every width.
     if (detail::sm70::enabled()) {
-        return sm70_projection_bytes(QType::T2_G128_FP16, QType::T2_G128_FP16, 12288, 5120,
-                                     min_columns, max_columns, policy);
+        return sm70_projection_bytes(QType::T2_G128_FP16, QType::T2_G128_FP16,
+                                     qk_rows + 2 * value_rows, input_rows, min_columns,
+                                     max_columns, policy);
     }
     std::size_t bytes = 0;
     for (std::int32_t columns = min_columns; columns <= max_columns; ++columns) {
         WorkspaceLayoutBuilder layout;
         if (!detail::t2_a8_admits(policy) ||
-            !detail::t2_a8_layout_activations(layout, 5120, columns)) {
-            (void)layout.alloc(DType::BF16, {4096, columns});
-            (void)layout.alloc(DType::BF16, {6144, columns});
+            !detail::t2_a8_layout_activations(layout, input_rows, columns)) {
+            (void)layout.alloc(DType::BF16, {qk_rows, columns});
+            (void)layout.alloc(DType::BF16, {value_rows, columns});
         }
         bytes = std::max(bytes, layout.peak_bytes(1));
     }
@@ -987,11 +1002,18 @@ std::size_t gdn_input_proj_split_workspace_capacity_bytes(
         throw std::invalid_argument("gdn_input_proj workspace: invalid token interval");
     }
     if (qk_qtype == QType::T2_G128_FP16 || value_z_qtype == QType::T2_G128_FP16) {
-        if (qk_qtype != value_z_qtype || qk_rows != 4096 || value_z_rows != 12288 ||
-            input_rows != 5120) {
+        // The registered T2 pairs: the 27B (qk 4096, value/z 12288, hidden 5120) and
+        // Ternary-Bonsai-2-9B (qk 4096, value/z 8192, hidden 4096). value and z split the parent
+        // evenly, so its value rows are half of value_z_rows.
+        const bool registered_pair =
+            qk_qtype == value_z_qtype && qk_rows == 4096 &&
+            ((value_z_rows == 12288 && input_rows == 5120) ||
+             (value_z_rows == 8192 && input_rows == 4096));
+        if (!registered_pair) {
             throw std::invalid_argument("gdn_input_proj workspace: unregistered T2 pair");
         }
-        return t2_two_parent_projection_bytes(min_tokens, max_tokens, policy);
+        return t2_two_parent_projection_bytes(input_rows, qk_rows, value_z_rows / 2, min_tokens,
+                                              max_tokens, policy);
     }
     const bool registered = qk_qtype == QType::Q4_G64_FP16 && qk_rows == 4096 &&
                             value_z_qtype == QType::Q5_G64_FP16 && value_z_rows == 12288 &&
@@ -1032,8 +1054,8 @@ void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& valu
     if (t2_two_parent(qk_weight, value_z_weight)) {
         throw std::invalid_argument("gdn_input_proj: the T2 pair needs the workspace overload");
     }
-    require_rowsplit(qk_weight, QType::Q4_G64_FP16, kQkRows, "qk weight");
-    require_rowsplit(value_z_weight, QType::Q5_G64_FP16, kParentRows, "value/z weight");
+    require_rowsplit(qk_weight, QType::Q4_G64_FP16, kQkRows, 5120, "qk weight");
+    require_rowsplit(value_z_weight, QType::Q5_G64_FP16, kParentRows, 5120, "value/z weight");
 
     detail::q4_q5_gdn_input_dispatch(x, qk_weight, value_z_weight, qkv, z, stream);
 }
@@ -1189,7 +1211,8 @@ std::size_t gdn_input_proj_split_conv_snapshot_workspace_capacity_bytes(
         const std::int32_t columns = std::max(batch_size, 1) * max_width;
         return composed_snapshot_capacity(
             2048 + 2048 + 6144, columns,
-            t2_two_parent_projection_bytes(std::max(batch_size, 1) * min_width, columns, policy));
+            t2_two_parent_projection_bytes(5120, 4096, 6144,
+                                           std::max(batch_size, 1) * min_width, columns, policy));
     }
     if (qk_qtype == QType::Q4_G64_FP16 && value_z_qtype == QType::Q5_G64_FP16) {
         return gdn_input_proj_conv_snapshot_workspace_capacity_bytes(2048, 2048, 6144, batch_size,
@@ -1212,7 +1235,8 @@ std::size_t gdn_input_proj_split_conv_record_workspace_capacity_bytes(
     std::int32_t min_width, std::int32_t max_width) {
     if (qk_qtype == QType::T2_G128_FP16 && value_z_qtype == QType::T2_G128_FP16) {
         require_record_capacity_domain(batch_size, min_width, max_width);
-        return t2_two_parent_projection_bytes(std::max(batch_size, 1) * min_width,
+        return t2_two_parent_projection_bytes(5120, 4096, 6144,
+                                              std::max(batch_size, 1) * min_width,
                                               std::max(batch_size, 1) * max_width, policy);
     }
     if (qk_qtype == QType::Q4_G64_FP16 && value_z_qtype == QType::Q5_G64_FP16) {
@@ -1295,19 +1319,26 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
                                   Tensor& value, Tensor& z, LinearPolicy policy, WorkspaceArena& ws,
                                   cudaStream_t stream) {
     validate_policy(policy);
-    constexpr std::int32_t kHidden     = 5120;
-    constexpr std::int32_t kQueryRows  = 2048;
-    constexpr std::int32_t kKeyRows    = 2048;
-    constexpr std::int32_t kValueRows  = 6144;
-    constexpr std::int32_t kZRows      = 6144;
-    constexpr std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
-    constexpr std::int32_t kParentRows = kValueRows + kZRows;
+    // The channels are the call's geometry: query, key and value side by side, with z splitting the
+    // value/z parent evenly. Both geometries put them at twice the hidden width (27B
+    // 2048+2048+6144 over 5120, Ternary-Bonsai-2-9B 2048+2048+4096 over 4096).
+    const std::int32_t kHidden     = x.ne[0];
+    const std::int32_t kQueryRows  = query.ne[0];
+    const std::int32_t kKeyRows    = key.ne[0];
+    const std::int32_t kValueRows  = value.ne[0];
+    const std::int32_t kZRows      = z.ne[0];
+    const std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
+    const std::int32_t kParentRows = kValueRows + kZRows;
+    if (kChannels != 2 * kHidden || kHidden % 128 != 0) {
+        throw std::invalid_argument(
+            "gdn_input_proj conv: the call's channels do not match its hidden width");
+    }
     const ConvGeometry geometry        = require_snapshot_input(x, kHidden);
     const bool ternary                 = t2_two_parent(qk_weight, value_z_weight);
     require_rowsplit(qk_weight, ternary ? QType::T2_G128_FP16 : QType::Q4_G64_FP16,
-                     kQueryRows + kKeyRows, "qk weight");
+                     kQueryRows + kKeyRows, ternary ? qk_weight.k : 5120, "qk weight");
     require_rowsplit(value_z_weight, ternary ? QType::T2_G128_FP16 : QType::Q5_G64_FP16,
-                     kParentRows, "value/z weight");
+                     kParentRows, ternary ? value_z_weight.k : 5120, "value/z weight");
     require_snapshot_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
                               snapshot_base_slots, kChannels, geometry);
     require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
@@ -1368,19 +1399,26 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
                                 LinearPolicy policy, WorkspaceArena& workspace,
                                 cudaStream_t stream) {
     validate_policy(policy);
-    constexpr std::int32_t kHidden     = 5120;
-    constexpr std::int32_t kQueryRows  = 2048;
-    constexpr std::int32_t kKeyRows    = 2048;
-    constexpr std::int32_t kValueRows  = 6144;
-    constexpr std::int32_t kZRows      = 6144;
-    constexpr std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
-    constexpr std::int32_t kParentRows = kValueRows + kZRows;
+    // The channels are the call's geometry: query, key and value side by side, with z splitting the
+    // value/z parent evenly. Both geometries put them at twice the hidden width (27B
+    // 2048+2048+6144 over 5120, Ternary-Bonsai-2-9B 2048+2048+4096 over 4096).
+    const std::int32_t kHidden     = x.ne[0];
+    const std::int32_t kQueryRows  = query.ne[0];
+    const std::int32_t kKeyRows    = key.ne[0];
+    const std::int32_t kValueRows  = value.ne[0];
+    const std::int32_t kZRows      = z.ne[0];
+    const std::int32_t kChannels   = kQueryRows + kKeyRows + kValueRows;
+    const std::int32_t kParentRows = kValueRows + kZRows;
+    if (kChannels != 2 * kHidden || kHidden % 128 != 0) {
+        throw std::invalid_argument(
+            "gdn_input_proj conv: the call's channels do not match its hidden width");
+    }
     const ConvGeometry geometry        = require_record_input(x, kHidden);
     const bool ternary                 = t2_two_parent(qk_weight, value_z_weight);
     require_rowsplit(qk_weight, ternary ? QType::T2_G128_FP16 : QType::Q4_G64_FP16,
-                     kQueryRows + kKeyRows, "qk weight");
+                     kQueryRows + kKeyRows, ternary ? qk_weight.k : 5120, "qk weight");
     require_rowsplit(value_z_weight, ternary ? QType::T2_G128_FP16 : QType::Q5_G64_FP16,
-                     kParentRows, "value/z weight");
+                     kParentRows, ternary ? value_z_weight.k : 5120, "value/z weight");
     require_record_operands(conv_weight, conv_states, valid_columns, initial_state_slots, kChannels,
                             geometry);
     require_conv_tensor(conv_record, kChannels, geometry.width, geometry.batch,

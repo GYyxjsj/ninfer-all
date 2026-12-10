@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 #include "core/qtype.h"
 #include "core/weight.h"
 #include "ninfer/ops/gdn_gating_proj.h"
@@ -58,7 +61,25 @@ GdnControlParentGeometry require_bf16_parent(const Weight& parent) {
         require_bf16_weight(parent, 64, 2048, "ab_weight");
         return {.input_rows = 2048, .heads = 32};
     }
+    // Ternary-Bonsai-2-9B: the 35B's 32 heads over hidden 4096, so its parent is 64 rows wide at a
+    // K of 4096 rather than 2048.
+    if (parent.n == 64 && parent.k == 4096) {
+        require_bf16_weight(parent, 64, 4096, "ab_weight");
+        return {.input_rows = 4096, .heads = 32};
+    }
     throw std::invalid_argument("gdn_gating_proj: unsupported ab_weight geometry");
+}
+
+// The geometry a call's own tensors state: the hidden width from x, the heads from A_log. The entry
+// points that take a and b separately have no parent to read it from, and every geometry they serve
+// (27B 48 over 5120, Ternary-Bonsai-2-9B 32 over 4096) is fully described by that pair.
+GdnControlParentGeometry require_control_geometry(const Tensor& x, const Tensor& A_log) {
+    const std::int32_t input_rows = x.ne[0];
+    const std::int32_t heads      = A_log.ne[0];
+    if (input_rows <= 0 || heads <= 0 || input_rows % 128 != 0) {
+        throw std::invalid_argument("gdn_gating_proj: unsupported control geometry");
+    }
+    return {.input_rows = input_rows, .heads = heads};
 }
 
 void require_vector_tensor(const Tensor& t, DType dtype, std::int32_t n0, const char* op,
@@ -106,13 +127,14 @@ void gdn_gating_proj(const Tensor& x, const Weight& a_weight, const Weight& b_we
                      Tensor& beta, DeviceExecutionView execution) {
     constexpr const char* op  = "gdn_gating_proj";
     const std::int32_t tokens = x.ne[1];
-    require_sequence_tensor(x, DType::BF16, 5120, tokens, op, "x");
-    require_vector_tensor(A_log, DType::FP32, 48, op, "A_log");
-    require_vector_tensor(dt_bias, DType::FP32, 48, op, "dt_bias");
-    require_sequence_tensor(g, DType::FP32, 48, tokens, op, "g");
-    require_sequence_tensor(beta, DType::FP32, 48, tokens, op, "beta");
-    require_bf16_weight(a_weight, 48, 5120, "a_weight");
-    require_bf16_weight(b_weight, 48, 5120, "b_weight");
+    const GdnControlParentGeometry geometry = require_control_geometry(x, A_log);
+    require_sequence_tensor(x, DType::BF16, geometry.input_rows, tokens, op, "x");
+    require_vector_tensor(A_log, DType::FP32, geometry.heads, op, "A_log");
+    require_vector_tensor(dt_bias, DType::FP32, geometry.heads, op, "dt_bias");
+    require_sequence_tensor(g, DType::FP32, geometry.heads, tokens, op, "g");
+    require_sequence_tensor(beta, DType::FP32, geometry.heads, tokens, op, "beta");
+    require_bf16_weight(a_weight, geometry.heads, geometry.input_rows, "a_weight");
+    require_bf16_weight(b_weight, geometry.heads, geometry.input_rows, "b_weight");
     require_execution(execution, op);
 
     detail::bf16_gdn_gating_dispatch(x, a_weight, b_weight, A_log, dt_bias, ws, g, beta, execution);
@@ -146,15 +168,16 @@ void gdn_norm_gating_proj(const Tensor& x, const Tensor& norm_weight, float eps,
     if (!(eps > 0.0F) || !std::isfinite(eps)) {
         throw std::invalid_argument("gdn_norm_gating_proj: eps must be positive and finite");
     }
-    require_sequence_tensor(x, DType::BF16, 5120, tokens, op, "x");
-    require_vector_tensor(norm_weight, DType::BF16, 5120, op, "norm_weight");
-    require_sequence_tensor(h, DType::BF16, 5120, tokens, op, "h");
-    require_vector_tensor(A_log, DType::FP32, 48, op, "A_log");
-    require_vector_tensor(dt_bias, DType::FP32, 48, op, "dt_bias");
-    require_sequence_tensor(g, DType::FP32, 48, tokens, op, "g");
-    require_sequence_tensor(beta, DType::FP32, 48, tokens, op, "beta");
-    require_bf16_weight(a_weight, 48, 5120, "a_weight");
-    require_bf16_weight(b_weight, 48, 5120, "b_weight");
+    const GdnControlParentGeometry geometry = require_control_geometry(x, A_log);
+    require_sequence_tensor(x, DType::BF16, geometry.input_rows, tokens, op, "x");
+    require_vector_tensor(norm_weight, DType::BF16, geometry.input_rows, op, "norm_weight");
+    require_sequence_tensor(h, DType::BF16, geometry.input_rows, tokens, op, "h");
+    require_vector_tensor(A_log, DType::FP32, geometry.heads, op, "A_log");
+    require_vector_tensor(dt_bias, DType::FP32, geometry.heads, op, "dt_bias");
+    require_sequence_tensor(g, DType::FP32, geometry.heads, tokens, op, "g");
+    require_sequence_tensor(beta, DType::FP32, geometry.heads, tokens, op, "beta");
+    require_bf16_weight(a_weight, geometry.heads, geometry.input_rows, "a_weight");
+    require_bf16_weight(b_weight, geometry.heads, geometry.input_rows, "b_weight");
     require_execution(execution, op);
 
     detail::bf16_gdn_norm_gating_dispatch(x, norm_weight, eps, h, a_weight, b_weight, A_log,
@@ -200,16 +223,17 @@ void gdn_norm_gating_proj_rotated(const Tensor& x, const Tensor& norm_weight, fl
         throw std::invalid_argument(
             "gdn_norm_gating_proj_rotated: eps must be positive and finite");
     }
-    require_sequence_tensor(x, DType::BF16, 5120, tokens, op, "x");
-    require_vector_tensor(norm_weight, DType::BF16, 5120, op, "norm_weight");
-    require_vector_tensor(signs, DType::BF16, 5120, op, "signs");
-    require_sequence_tensor(h, DType::BF16, 5120, tokens, op, "h");
-    require_vector_tensor(A_log, DType::FP32, 48, op, "A_log");
-    require_vector_tensor(dt_bias, DType::FP32, 48, op, "dt_bias");
-    require_sequence_tensor(g, DType::FP32, 48, tokens, op, "g");
-    require_sequence_tensor(beta, DType::FP32, 48, tokens, op, "beta");
-    require_bf16_weight(a_weight, 48, 5120, "a_weight");
-    require_bf16_weight(b_weight, 48, 5120, "b_weight");
+    const GdnControlParentGeometry geometry = require_control_geometry(x, A_log);
+    require_sequence_tensor(x, DType::BF16, geometry.input_rows, tokens, op, "x");
+    require_vector_tensor(norm_weight, DType::BF16, geometry.input_rows, op, "norm_weight");
+    require_vector_tensor(signs, DType::BF16, geometry.input_rows, op, "signs");
+    require_sequence_tensor(h, DType::BF16, geometry.input_rows, tokens, op, "h");
+    require_vector_tensor(A_log, DType::FP32, geometry.heads, op, "A_log");
+    require_vector_tensor(dt_bias, DType::FP32, geometry.heads, op, "dt_bias");
+    require_sequence_tensor(g, DType::FP32, geometry.heads, tokens, op, "g");
+    require_sequence_tensor(beta, DType::FP32, geometry.heads, tokens, op, "beta");
+    require_bf16_weight(a_weight, geometry.heads, geometry.input_rows, "a_weight");
+    require_bf16_weight(b_weight, geometry.heads, geometry.input_rows, "b_weight");
     require_execution(execution, op);
     if ((reinterpret_cast<std::uintptr_t>(signs.data) & 15U) != 0 ||
         (reinterpret_cast<std::uintptr_t>(h.data) & 15U) != 0) {

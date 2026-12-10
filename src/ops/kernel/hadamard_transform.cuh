@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 #pragma once
 
 // ninfer::ops - normalized 1024-point Sylvester Walsh-Hadamard transform with a sign vector, one
@@ -235,6 +238,52 @@ __launch_bounds__(WarpsPerCta* kWarpSize) __global__
             v[r][j] = value;
         }
         store_vec(out + base + hadamard_lane_offset(lane, r), hadamard_pack8(v[r]));
+    }
+}
+
+// Whole-block variant for recipes whose Prism block spans more than the engine's native 1024
+// columns (the Ternary-Bonsai-2-9B recipe rotates 4096 columns at once). One CTA per
+// (column, block) item keeps the block in shared memory so all log2(BlockSize) stages cross it;
+// the sign vector of that width applies once, at the same position SignsAfter selects.
+template <bool SignsAfter, int BlockSize, int Threads>
+__launch_bounds__(Threads) __global__
+    void hadamard_transform_block_kernel(const __nv_bfloat16* __restrict__ x,
+                                         const __nv_bfloat16* __restrict__ signs,
+                                         __nv_bfloat16* __restrict__ out, std::int64_t items,
+                                         std::int32_t blocks_per_column) {
+    __shared__ float block[BlockSize];
+    const std::int64_t item = static_cast<std::int64_t>(blockIdx.x);
+    if (item >= items) { return; }
+    const std::int64_t column = item / blocks_per_column;
+    const int index           = static_cast<int>(item - column * blocks_per_column);
+    const std::int64_t base =
+        column * static_cast<std::int64_t>(blocks_per_column) * BlockSize +
+        static_cast<std::int64_t>(index) * BlockSize;
+    const __nv_bfloat16* block_signs = signs + static_cast<std::int64_t>(index) * BlockSize;
+
+    for (int i = threadIdx.x; i < BlockSize; i += Threads) {
+        const float v = __bfloat162float(x[base + i]);
+        const float s = __bfloat162float(block_signs[i]);
+        block[i]      = SignsAfter ? v : __fmul_rn(v, s);
+    }
+    __syncthreads();
+
+    for (int h = 1; h < BlockSize; h <<= 1) {
+        for (int p = threadIdx.x; p < BlockSize / 2; p += Threads) {
+            const int j   = (p / h) * (h << 1) + (p & (h - 1));
+            const float a = block[j];
+            const float b = block[j + h];
+            block[j]      = __fadd_rn(a, b);
+            block[j + h]  = __fsub_rn(a, b);
+        }
+        __syncthreads();
+    }
+
+    const float inv = 1.0f / sqrtf(static_cast<float>(BlockSize));
+    for (int i = threadIdx.x; i < BlockSize; i += Threads) {
+        float value = __fmul_rn(block[i], inv);
+        if constexpr (SignsAfter) { value = __fmul_rn(value, __bfloat162float(block_signs[i])); }
+        out[base + i] = __float2bfloat16(value);
     }
 }
 

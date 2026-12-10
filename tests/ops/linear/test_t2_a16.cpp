@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 #include "ops/linear/linear_test_common.h"
 
 #include <array>
@@ -37,6 +40,23 @@ int t2_a16_conformance() {
                           {131072, 5120, 211U, Comparison::SampledRows, false, kDecode});
     failures += run_shape("T2_A16", ActivationCompute::A16, make_t2_g128_fp16_weight,
                           {248320, 5120, 213U, Comparison::SampledRows, false, kDecode});
+
+    // Ternary-Bonsai-2-9B (Qwen3.5-9B): hidden 4096. Every one of its matrices takes the
+    // runtime-shape route (k % 512, n % 32) because K is not one of the registered 27B widths.
+    failures += run_shape("T2_A16", ActivationCompute::A16, make_t2_g128_fp16_weight,
+                          {4096, 4096, 401U, Comparison::Full, true, kDecode});
+    failures += run_shape("T2_A16", ActivationCompute::A16, make_t2_g128_fp16_weight,
+                          {1024, 4096, 403U, Comparison::Full, false, kDecode});
+    failures += run_shape("T2_A16", ActivationCompute::A16, make_t2_g128_fp16_weight,
+                          {2048, 4096, 405U, Comparison::Full, true, kDecode});
+    failures += run_shape("T2_A16", ActivationCompute::A16, make_t2_g128_fp16_weight,
+                          {8192, 4096, 407U, Comparison::SampledRows, false, kDecode});
+    failures += run_shape("T2_A16", ActivationCompute::A16, make_t2_g128_fp16_weight,
+                          {24576, 4096, 409U, Comparison::SampledRows, false, kDecode});
+    failures += run_shape("T2_A16", ActivationCompute::A16, make_t2_g128_fp16_weight,
+                          {4096, 12288, 411U, Comparison::SampledRows, false, kDecode});
+    failures += run_shape("T2_A16", ActivationCompute::A16, make_t2_g128_fp16_weight,
+                          {248320, 4096, 413U, Comparison::SampledRows, false, kDecode});
 
     return failures;
 }

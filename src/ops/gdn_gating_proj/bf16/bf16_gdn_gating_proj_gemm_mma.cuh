@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 #pragma once
 
 // SM120 BF16 GDN gating projection for the two exact registered geometries:
@@ -48,8 +51,18 @@ struct Bf16Gdn35Geometry {
     static constexpr int kBlockN = 64;
 };
 
+// Ternary-Bonsai-2-9B: the same 32 heads and BN64 tile as the 35B, at hidden 4096. Its 64 K tiles
+// divide by every split the 35B routes use, so it takes that route table and those schedules; only
+// the hidden width differs, and with it what this unit compiles (see k9K in the kernels).
+struct Bf16Gdn9Geometry {
+    static constexpr int kHeads  = 32;
+    static constexpr int kHidden = 4096;
+    static constexpr int kBlockN = 64;
+};
+
 static_assert(Bf16Gdn27Geometry::kHidden % kBf16GdnBlockK == 0);
 static_assert(Bf16Gdn35Geometry::kHidden % kBf16GdnBlockK == 0);
+static_assert(Bf16Gdn9Geometry::kHidden % kBf16GdnBlockK == 0);
 
 __device__ __forceinline__ int bf16_gdn_swizzle(int row, int col) {
     return (col & ~63) + gemm_swz64(row, col & 63);

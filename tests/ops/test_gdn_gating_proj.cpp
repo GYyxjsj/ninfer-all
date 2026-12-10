@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 #include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/qtype.h"
@@ -38,6 +41,8 @@ struct Geometry {
 constexpr Geometry kQwen27{"qwen3_6_27b", 5120, 48, false};
 constexpr Geometry kQwen38Parent{"qwen3_8_27b_parent", 5120, 48, true};
 constexpr Geometry kQwen35{"qwen3_6_35b_a3b", 2048, 32, true};
+// Ternary-Bonsai-2-9B (Qwen3.5-9B): the 35B's head count and parent storage at hidden 4096.
+constexpr Geometry kQwen9{"qwen3_5_9b", 4096, 32, true};
 
 #if defined(NINFER_SFU_SOFTPLUS) && NINFER_SFU_SOFTPLUS
 // The SFU softplus carries lg2.approx's error, about 2e-6 of the result.
@@ -894,6 +899,23 @@ int main() {
     failures += run_norm_projection_case(kQwen35, 16, 0x4010u, norm_execution);
     failures += run_norm_projection_case(kQwen35, 17, 0x4011u, norm_execution);
     failures += run_norm_projection_case(kQwen35, 64, 0x4040u, norm_execution);
+
+    // The 9B geometry: the 35B's head count and contiguous-parent storage at hidden 4096.
+    failures += verify_workspace_capacity_contract(
+        kQwen9, plan_endpoints(kQwen9, device.multiprocessor_count(), 3905));
+    for (const std::int32_t tokens : {1, 8, 16, 17, 64, 1024, 2049}) {
+        failures += run_projection_case(kQwen9, tokens,
+                                        0x5100u + static_cast<std::uint32_t>(tokens), execution);
+    }
+    for (const std::int32_t tokens : {1, 16, 17, 64, 1024, 2049}) {
+        failures += run_norm_projection_case(kQwen9, tokens, 0x5500u + tokens, norm_execution);
+    }
+    for (const std::int32_t tokens : {1, 2, 3, 8, 64}) {
+        for (const bool transposed : {false, true}) {
+            failures += run_vector_input_case(kQwen9, tokens, 0x5900u + tokens, norm_execution,
+                                              false, transposed);
+        }
+    }
 
     // Requalify the retained BF16-staging profile at every prefill reduction boundary.
     for (int tokens : {1024, 1025, 2048, 2049, 4097})

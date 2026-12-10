@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 // ninfer::ops - hadamard_transform wrapper: public api validation and launcher dispatch.
 #include "ninfer/ops/hadamard_transform.h"
 #include "ninfer/ops/gated_rmsnorm.h"
@@ -9,6 +12,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -17,6 +21,15 @@ namespace ninfer::ops {
 namespace {
 
 constexpr std::int32_t kBlock = 1024;
+
+// A recipe whose Prism block spans more than the engine's native 1024 columns cannot use the
+// fixed-width fused producers; those kernels rotate 1024-column quarters, which is a different
+// basis from the whole-row block they claim to invert. Such recipes fall back to the generic
+// transform, which handles a whole-block width. The 9B recipe sets 4096.
+bool wide_hadamard_block() {
+    const char* text = std::getenv("NINFER_HADAMARD_BLOCK");
+    return text != nullptr && std::atoi(text) > kBlock;
+}
 
 std::int64_t checked_numel(const Tensor& tensor, const char* label) {
     std::int64_t total = 1;
@@ -174,7 +187,8 @@ void rmsnorm_hadamard(const Tensor& x, const Tensor& weight, float eps, bool uni
     if (x.ne[0] != width) {
         throw std::invalid_argument("rmsnorm_hadamard: x.ne[0] must equal the sign width");
     }
-    if (width == detail::kRmsnormHadamardFusedWidth && x.dtype == DType::BF16 &&
+    if (width == detail::kRmsnormHadamardFusedWidth && !wide_hadamard_block() &&
+        x.dtype == DType::BF16 &&
         weight.dtype == DType::BF16 && x.is_contiguous() && weight.is_contiguous() &&
         x.numel() == out.numel() && weight.numel() == width && x.data != nullptr &&
         weight.data != nullptr && aligned4(x.data) && aligned4(weight.data) && std::isfinite(eps) &&
@@ -205,7 +219,7 @@ void gated_rmsnorm_hadamard(const Tensor& x, const Tensor& weight, const Tensor&
             "gated_rmsnorm_hadamard: the sign width must be a whole number of x rows");
     }
     const std::int32_t heads = width / d;
-    if (d == detail::kGatedRmsnormHadamardFusedHeadDim &&
+    if (!wide_hadamard_block() && d == detail::kGatedRmsnormHadamardFusedHeadDim &&
         heads % detail::kGatedRmsnormHadamardFusedRows == 0 && x.dtype == DType::BF16 &&
         z.dtype == DType::BF16 && weight.dtype == DType::BF16 && x.is_contiguous() &&
         z.is_contiguous() && weight.is_contiguous() && x.numel() == out.numel() &&

@@ -1,3 +1,6 @@
+# Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+# Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+# Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 add_library(ninfer_linear_test_support STATIC
   "${CMAKE_CURRENT_LIST_DIR}/linear_test_common.cpp")
 ninfer_test_includes(ninfer_linear_test_support)
@@ -26,6 +29,7 @@ ninfer_add_op_test(ninfer_linear_rowsplit_runtime_shape_test
   LIBRARIES ninfer_linear_test_support)
 
 ninfer_add_op_test(ninfer_linear_t2_a16_test
+  STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_t2_a16.cpp"
   LIBRARIES ninfer_linear_test_support)
 

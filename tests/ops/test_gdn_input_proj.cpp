@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 #include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "core/weight.h"
@@ -186,13 +189,26 @@ int run_q4_q5() {
 // The ternary parents through the policy form: the integer routes (the small-T kernel up to 192
 // tokens, the padded prefill GEMM above) write q/k and value straight into qkv and z into its plane
 // from one quantisation.
-int run_t2_case(DevicePackedWeight& query_key, DevicePackedWeight& value_z_weight,
-                std::int32_t tokens) {
-    constexpr std::int32_t kHidden      = 5120;
-    constexpr std::int32_t kQkRows      = 4096;
-    constexpr std::int32_t kValueRows   = 6144;
-    constexpr std::int32_t kZRows       = 6144;
-    constexpr std::int32_t kRows        = kQkRows + kValueRows;
+// The ternary projection's geometry: query/key and value/z parents over one hidden width.
+struct T2Shape {
+    std::int32_t hidden;
+    std::int32_t qk_rows;
+    std::int32_t value_rows;
+    std::int32_t z_rows;
+};
+
+// Qwen3.6-27B and Ternary-Bonsai-2-9B (Qwen3.5-9B): the same two-parent T2 layout at hidden 5120
+// and 4096. The 9B's K takes the runtime-shape route, so it is worth its own case.
+constexpr T2Shape kT2Qwen27{5120, 4096, 6144, 6144};
+constexpr T2Shape kT2Qwen9{4096, 4096, 4096, 4096};
+
+int run_t2_case(const T2Shape& shape, DevicePackedWeight& query_key,
+                DevicePackedWeight& value_z_weight, std::int32_t tokens) {
+    const std::int32_t kHidden    = shape.hidden;
+    const std::int32_t kQkRows    = shape.qk_rows;
+    const std::int32_t kValueRows = shape.value_rows;
+    const std::int32_t kZRows     = shape.z_rows;
+    const std::int32_t kRows      = kQkRows + kValueRows;
     constexpr ops::LinearPolicy kPolicy = ops::LinearPolicy::AllowA8Int;
     const std::vector<float> activation = make_bf16_activation(kHidden, tokens, 431U + tokens);
     const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
@@ -245,7 +261,21 @@ int run_t2() {
     int failures = 0;
     for (const std::int32_t tokens :
          {1, 2, 4, 8, 9, 16, 17, 33, 65, 128, 129, 192, 193, 300, 600, 1007, 1024}) {
-        failures += run_t2_case(query_key, value_z_weight, tokens);
+        failures += run_t2_case(kT2Qwen27, query_key, value_z_weight, tokens);
+    }
+    return failures;
+}
+
+int run_t2_9b() {
+    DevicePackedWeight query_key(quantized_weight::make_patterned_weight(
+        QType::T2_G128_FP16, kT2Qwen9.qk_rows, kT2Qwen9.hidden, 443U));
+    DevicePackedWeight value_z_weight(quantized_weight::make_patterned_weight(
+        QType::T2_G128_FP16, kT2Qwen9.value_rows + kT2Qwen9.z_rows, kT2Qwen9.hidden, 449U));
+    int failures = 0;
+    for (const std::int32_t tokens : {1, 2, 4, 8, 9, 16, 17, 33, 65, 128}) {
+        std::cout << "  t2_9b T=" << tokens << std::flush;
+        failures += run_t2_case(kT2Qwen9, query_key, value_z_weight, tokens);
+        std::cout << " (" << failures << ")\n" << std::flush;
     }
     return failures;
 }
@@ -555,11 +585,22 @@ int main() {
     }
 
     int failures = 0;
-    failures += run_q4_q5();
-    failures += run_t2();
-    failures += run_q8();
-    failures += run_nvfp4();
-    failures += run_fp8();
+    try {
+        const auto stage = [&](const char* label, auto&& body) {
+            std::cout << "stage " << label << std::flush;
+            failures += body();
+            std::cout << " done (" << failures << ")\n" << std::flush;
+        };
+        stage("q4_q5", [] { return run_q4_q5(); });
+        stage("t2", [] { return run_t2(); });
+        stage("t2_9b", [] { return run_t2_9b(); });
+        stage("q8", [] { return run_q8(); });
+        stage("nvfp4", [] { return run_nvfp4(); });
+        stage("fp8", [] { return run_fp8(); });
+    } catch (const std::exception& error) {
+        std::cerr << "\ngdn_input_proj threw: " << error.what() << '\n';
+        return 1;
+    }
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_input_proj\n";
     return failures == 0 ? 0 : 1;
 }
