@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 #include "models/qwen3_5/frontend/output_session.h"
 #include "text/structured_output.h"
 #include "text/bad_words.h"
@@ -14,10 +17,12 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace ninfer::models::qwen3_5 {
@@ -41,6 +46,22 @@ void append_delta(PublishedOutput& output, OutputChannel channel, std::string te
     }
 }
 
+// A byte-level vocabulary can hold tokens whose bytes never form a code point on their own: the
+// Qwen 9B vocabulary has, for instance, `ª½`, whose bytes are 0xaa 0xbd, two continuation bytes
+// with no lead byte before them. The default publishes U+FFFD for every such byte, so the text
+// accounts for all the bytes the model emitted and the token prefix stays exact.
+//
+// NINFER_UTF8_INVALID=drop leaves those bytes out of the text instead. The text then reads
+// cleanly for prompts the model degenerates on, at the cost of no longer recording that the bytes
+// were there: an offset in the text no longer maps to a token boundary.
+bool drop_invalid_utf8() {
+    static const bool drop = [] {
+        const char* text = std::getenv("NINFER_UTF8_INVALID");
+        return text != nullptr && std::string_view(text) == "drop";
+    }();
+    return drop;
+}
+
 std::string consume_generated_utf8(std::string& pending) {
     std::string decoded;
     decoded.reserve(pending.size());
@@ -59,7 +80,7 @@ std::string consume_generated_utf8(std::string& pending) {
         } else if (lead >= 0xf0U && lead <= 0xf4U) {
             length = 4;
         } else {
-            decoded.append(kUtf8Replacement);
+            if (!drop_invalid_utf8()) { decoded.append(kUtf8Replacement); }
             ++offset;
             continue;
         }
@@ -87,7 +108,7 @@ std::string consume_generated_utf8(std::string& pending) {
             if (byte < minimum || byte > maximum) {
                 // Replace one maximal subpart. The first byte that cannot continue this sequence
                 // is deliberately left for the next iteration, so valid following text is kept.
-                decoded.append(kUtf8Replacement);
+                if (!drop_invalid_utf8()) { decoded.append(kUtf8Replacement); }
                 offset += index;
                 malformed = true;
                 break;
@@ -598,8 +619,10 @@ void terminalize(DecoderState& state, const StopPolicy& policy, const ToolCallGu
         // Publish the standard replacement character rather than an invalid
         // UTF-8 suffix; the logical token prefix remains exact.
         state.utf8_pending.clear();
-        feed_decoded_text(state, kUtf8Replacement, policy, guard, emitted, committed_tokens,
-                          nullptr);
+        if (!drop_invalid_utf8()) {
+            feed_decoded_text(state, kUtf8Replacement, policy, guard, emitted, committed_tokens,
+                              nullptr);
+        }
     }
     if (state.in_reasoning) {
         // A close marker still pending at the end of the turn is the model's implicit close.

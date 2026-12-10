@@ -85,7 +85,7 @@ SwiGLU branch and the attention output gate — again norm-preserving, semantics
 
 ## What changed
 
-Nineteen files, +910 / −123. Nothing else.
+Twenty files, +930 / −123. Nothing else.
 
 **Generalized block width** (`NINFER_HADAMARD_BLOCK`, default 1024):
 
@@ -113,6 +113,13 @@ K=4096):
 - Tests: `tests/ops/linear/test_t2_a16.cpp` (7 new shapes incl. K=4096 and K=12288),
   `tests/ops/test_gdn_gating_proj.cpp`, `tests/ops/test_gdn_input_proj.cpp`, and their cmake
   registration.
+
+**Optional UTF-8 policy** (`NINFER_UTF8_INVALID`, default unchanged):
+
+- `src/models/qwen3_5/frontend/output_session.cpp` — `drop_invalid_utf8()` gates the three places
+  that publish U+FFFD for a byte that cannot form a code point. The default still replaces, so
+  every emitted byte stays accounted for; `drop` omits them. See [Known limitations](#known-limitations)
+  for the token that triggers this.
 
 ## Build
 
@@ -172,9 +179,18 @@ Embedding reconstruction, independent of the engine: the whole five-token tile f
 
 ## Known limitations
 
-- **Detokenizer, not the model**: some byte-level inputs (`hello`, `####`, `abcdefgh`) start
-  with a U+FFFD pair before recovering. A multi-byte UTF-8 character split across two tokens is
-  emitted before the continuation arrives. Normal prompts are unaffected.
+- **Byte tokens that cannot form a character.** The vocabulary holds entries whose bytes never
+  make a code point: id 151353 is `ª½`, whose byte-level decode is `0xaa 0xbd` — two continuation
+  bytes with no lead byte in front of them. A model that picks this token (the 9B does for
+  `hello`, `####`, `abcdefgh`) emits bytes that no decoder can turn into text, and the default
+  publishes U+FFFD for each of them, which reads as `��`.
+
+  This is the model's choice of token, not a decoder fault. Upstream's replacement is deliberate:
+  it keeps every emitted byte accounted for, which is what makes the token prefix exact.
+  `NINFER_UTF8_INVALID=drop` leaves those bytes out of the text instead — `hello` then reads
+  `\n</think>\n\n你好！我是 Qwen3.5` with no replacement characters — at the cost of a text offset
+  no longer mapping to a token boundary. Normal prompts never reach this path, and the default is
+  unchanged.
 - The block-width kernels use whole-block shared memory and `log2(BlockSize)` synchronized
   butterflies. They are materially slower than the native warp-register 1024-point kernel. A
   `template <class Plan>` generalization of `hadamard_1024_butterfly` that keeps the register
