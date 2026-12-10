@@ -228,3 +228,18 @@ stating the change, per Apache-2.0 §4(b). See `NOTICE`.
 
 The artifact is a conversion of PrismML's `Ternary-Bonsai-2-9B` and is published separately;
 see its model card for that license.
+
+## 2026-12-10 metadata and MTP update
+
+- Read artifact metadata `hadamard_block_size` (1024 or 4096) during model loading.
+- Split the MTP packed projection using model head geometry rather than fixed 27B widths.
+- The refreshed model records block size 4096 and chat EOS ids `[248044,248046]`.
+- Refreshed artifact SHA-256: `fe66e131fccbf5f7ea8092d68154975baa5378e5f9208c493a35943470829a4a`.
+- Windows local serving was checked with the existing compatible binary, 32768 context,
+  Bearer authentication, non-streaming and streaming requests, and the rank-1 AtomicChat
+  adapter at scale 1. Keep `NINFER_HADAMARD_BLOCK=4096` for that existing binary.
+- The source update has not completed a full C++/CUDA rebuild or integrated regression
+  run. The CNB publication host has no CUDA compiler. Do not interpret artifact upload
+  or `git diff --check` as a successful source build.
+- Ordinary decode measured about 114 token/s; one MTP draft=1 run measured about
+  144.5 token/s with 92/162 acceptance. The repeated comparison remains incomplete.

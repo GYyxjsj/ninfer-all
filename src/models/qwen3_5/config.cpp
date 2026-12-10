@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 #include "models/qwen3_5/config.h"
 
 #include "artifact/schema.h"
@@ -534,6 +537,18 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             throw ArtifactError("unknown proposal head selection");
         }
         Config out;
+        const auto& metadata = directory.metadata;
+        if (metadata.contains("hadamard_block_size")) {
+            const Json& block_value = metadata.at("hadamard_block_size");
+            if (!block_value.is_number_unsigned() && !block_value.is_number_integer()) {
+                throw ArtifactError("metadata.hadamard_block_size must be an integer");
+            }
+            const auto block = block_value.get<std::uint32_t>();
+            if (block != 1024 && block != 4096) {
+                throw ArtifactError("metadata.hadamard_block_size must be 1024 or 4096");
+            }
+            out.hadamard_block_size = block;
+        }
         out.mtp  = options.speculative == SpeculativeBackend::Mtp;
         out.text = text(directory.component("text").config, out.mtp);
         if (directory.components.contains("loop")) {

@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 #include "models/qwen3_5/load.h"
 
 #include "artifact/materializer.h"
@@ -12,6 +15,7 @@
 #include "core/tensor_split.h"
 #include "models/qwen3_5/load/bindings.h"
 #include "models/qwen3_5/load/vision_cpu.h"
+#include "ops/launcher/hadamard_transform.h"
 
 #include <algorithm>
 #include <cmath>
@@ -94,6 +98,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
     out->options = options;
     out->artifact_path = std::move(artifact_path);
     out->config  = parse_config(reader.directory(), options);
+    ops::detail::set_hadamard_block_size(static_cast<int>(out->config.hadamard_block_size));
     artifact::Binder binder(reader);
     out->resources = loading::bind_resources(binder, out->config);
     loading::Bindings bindings(binder, options);

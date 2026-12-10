@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 #include "ninfer/ops/mtp_pack.h"
 #include "ops/launcher/mtp_pack.h"
 
@@ -55,21 +58,28 @@ void mtp_split_attn_in(const Tensor& attn_in, Tensor& q, Tensor& k, Tensor& gate
     require_bf16_contiguous_nonnull(v, op, "v");
     const std::int32_t tokens = attn_in.ne[1];
     if (tokens <= 0) { throw std::invalid_argument("mtp_split_attn_in: T must be positive"); }
-    require_shape(attn_in, 14336, tokens, op, "attn_in");
-    if (q.ne[0] != 256 || q.ne[1] != 24 || q.ne[2] != tokens || q.ne[3] != 1) {
+    const std::int32_t head_dim = q.ne[0];
+    const std::int32_t q_heads = q.ne[1];
+    const std::int32_t kv_heads = k.ne[1];
+    if (head_dim <= 0 || q_heads <= 0 || kv_heads <= 0 ||
+        static_cast<std::int64_t>(head_dim) * 2LL * (q_heads + kv_heads) != attn_in.ne[0]) {
+        throw std::invalid_argument(std::string(op) + ": invalid packed attention width");
+    }
+    require_shape(attn_in, attn_in.ne[0], tokens, op, "attn_in");
+    if (q.ne[0] != head_dim || q.ne[1] != q_heads || q.ne[2] != tokens || q.ne[3] != 1) {
         throw std::invalid_argument("mtp_split_attn_in: invalid shape for q");
     }
-    if (k.ne[0] != 256 || k.ne[1] != 4 || k.ne[2] != tokens || k.ne[3] != 1) {
+    if (k.ne[0] != head_dim || k.ne[1] != kv_heads || k.ne[2] != tokens || k.ne[3] != 1) {
         throw std::invalid_argument("mtp_split_attn_in: invalid shape for k");
     }
-    if (gate.ne[0] != 256 || gate.ne[1] != 24 || gate.ne[2] != tokens || gate.ne[3] != 1) {
+    if (gate.ne[0] != head_dim || gate.ne[1] != q_heads || gate.ne[2] != tokens || gate.ne[3] != 1) {
         throw std::invalid_argument("mtp_split_attn_in: invalid shape for gate");
     }
-    if (v.ne[0] != 256 || v.ne[1] != 4 || v.ne[2] != tokens || v.ne[3] != 1) {
+    if (v.ne[0] != head_dim || v.ne[1] != kv_heads || v.ne[2] != tokens || v.ne[3] != 1) {
         throw std::invalid_argument("mtp_split_attn_in: invalid shape for v");
     }
 
-    detail::mtp_split_attn_in_launch(attn_in, q, k, gate, v, stream);
+    detail::mtp_split_attn_in_launch(attn_in, q, k, gate, v, q_heads, kv_heads, head_dim, stream);
 }
 
 } // namespace ninfer::ops

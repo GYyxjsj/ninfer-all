@@ -18,6 +18,7 @@ namespace ninfer::ops::detail {
 namespace {
 
 constexpr int kWarpsPerCta = 4;
+int configured_hadamard_block_size_value = 0;
 
 // A row-covering Prism block (the 9B recipe's 4096) needs the whole row in shared memory, so that
 // path runs one CTA per token with four warps.
@@ -27,6 +28,8 @@ constexpr int kEmbedWholeRowThreads = 256;
 // The recipe's Prism block size. The artifact metadata does not record it, so the operator sets
 // it; 1024 is the 27B recipe's block and the engine's native layout, 4096 is the 9B recipe's.
 int hadamard_block_size() {
+    if (configured_hadamard_block_size_value > 0) { return configured_hadamard_block_size_value; }
+    if (std::getenv("NINFER_HADAMARD_BLOCK") == nullptr) { return kHadamardTransformBlock; }
     static const int value = [] {
         const char* text = std::getenv("NINFER_HADAMARD_BLOCK");
         const int parsed = text != nullptr ? std::atoi(text) : 0;
@@ -225,6 +228,14 @@ void sigmoid_mul_hadamard_launch(const Tensor& gate, const Tensor& x, const Tens
     CUDA_CHECK(cudaGetLastError());
 }
 
+void set_hadamard_block_size(int block_size) noexcept {
+    configured_hadamard_block_size_value = block_size;
+}
+
+int configured_hadamard_block_size() noexcept {
+    return hadamard_block_size();
+}
+
 void embedding_rotated_t2_launch(const Tensor& ids, const Weight& table, const Tensor& signs,
                                  Tensor& out, cudaStream_t stream) {
     const std::int32_t width = out.ne[0];
@@ -277,6 +288,10 @@ void embedding_rotated_ptq1_launch(const Tensor& ids, const Weight& table, const
 void hadamard_transform_launch(const Tensor& x, const Tensor& signs, bool inverse, Tensor& out,
                                cudaStream_t stream) {
     const std::int32_t k                 = x.ne[0];
+    const int block_size = hadamard_block_size();
+    if (k % block_size != 0) {
+        throw std::invalid_argument("hadamard_transform: width must be divisible by configured block size");
+    }
     const std::int32_t blocks_per_column = k / kHadamardTransformBlock;
     const std::int64_t columns           = x.numel() / k;
     const std::int64_t items             = columns * blocks_per_column;

@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 #include "models/qwen3_5/execution/mtp.h"
 
 #include "core/layout.h"
@@ -63,8 +66,11 @@ std::size_t mtp_projection_workspace_bytes(const MtpProjectionParameters& parame
     const auto& p = parameters.packed;
     const auto& w = p.weight;
     if (!parameters.rows) {
-        return ops::attn_input_proj_workspace_capacity_bytes(w.qtype, w.n, w.k, p.policy, first,
-                                                             last);
+        WorkspaceLayoutBuilder layout;
+        (void)layout.alloc(DType::BF16, {w.n, last});
+        (void)layout.alloc_bytes(
+            ops::linear_workspace_capacity_bytes(w.qtype, w.n, w.k, p.policy, first, last));
+        return layout.peak_bytes(1);
     }
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::BF16, {w.n, last});
@@ -109,11 +115,9 @@ void mtp_projection(const Tensor& hidden, const MtpProjectionParameters& paramet
                     const AttentionConfig& config, Tensor& query, Tensor& gate, Tensor& key,
                     Tensor& value, WorkspaceArena& workspace, cudaStream_t stream) {
     const auto& p = parameters.packed;
-    if (!parameters.rows) {
-        ops::attn_input_proj(hidden, p.weight, query, gate, key, value, p.policy, workspace,
-                             stream);
-        return;
-    }
+    // MTP's packed projection concatenates Q,K,Q,KV in the artifact, while the generic attention
+    // projection assumes Q,K,V,G. Splitting the projected rows explicitly preserves the model's
+    // learned layout and supports arbitrary head geometry.
     if (unpacked(parameters)) {
         Tensor* outputs[] = {&query, &key, &gate, &value};
         for (std::size_t i = 0; i < 4; ++i) {

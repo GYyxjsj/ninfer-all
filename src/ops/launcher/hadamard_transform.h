@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 #pragma once
 
 // ninfer::ops::detail - private launch prototype for hadamard_transform.
@@ -17,6 +20,8 @@ inline constexpr std::int32_t kRmsnormHadamardFusedWidth        = 5120;
 inline constexpr std::int32_t kGatedRmsnormHadamardFusedHeadDim = 128;
 inline constexpr std::int32_t kGatedRmsnormHadamardFusedRows    = 16;
 
+void set_hadamard_block_size(int block_size) noexcept;
+[[nodiscard]] int configured_hadamard_block_size() noexcept;
 void hadamard_transform_launch(const Tensor& x, const Tensor& signs, bool inverse, Tensor& out,
                                cudaStream_t stream);
 // The producers' vector_input (null: none) also receives out as the GGUF vector products' q8_1

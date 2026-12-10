@@ -1,3 +1,6 @@
+// Modified 2026-12-10 by GYyxjsj (https://github.com/GYyxjsj) for the
+// Ternary Bonsai 2 9B port. See contrib/bonsai2-9b/README.md.
+// Upstream: iamwavecut/ninfer-all @ b38f001. Apache-2.0; see LICENSE.
 #pragma once
 
 #include "core/qtype.h"
@@ -241,6 +244,7 @@ struct DraftConfig {
 };
 
 struct Config {
+    std::uint32_t hadamard_block_size = 1024;
     TextConfig text;
     std::optional<VisionConfig> vision;
     bool mtp = false;

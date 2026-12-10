@@ -22,13 +22,8 @@ namespace {
 
 constexpr std::int32_t kBlock = 1024;
 
-// A recipe whose Prism block spans more than the engine's native 1024 columns cannot use the
-// fixed-width fused producers; those kernels rotate 1024-column quarters, which is a different
-// basis from the whole-row block they claim to invert. Such recipes fall back to the generic
-// transform, which handles a whole-block width. The 9B recipe sets 4096.
 bool wide_hadamard_block() {
-    const char* text = std::getenv("NINFER_HADAMARD_BLOCK");
-    return text != nullptr && std::atoi(text) > kBlock;
+    return detail::configured_hadamard_block_size() > kBlock;
 }
 
 std::int64_t checked_numel(const Tensor& tensor, const char* label) {
