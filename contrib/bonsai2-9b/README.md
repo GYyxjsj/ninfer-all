@@ -17,6 +17,34 @@ Supersedes nothing. Touches nothing outside the port. Every changed line is in t
 | Decode | 114 tok/s |
 | Prefill | 656–798 tok/s |
 
+## The artifact
+
+`bonsai2_9b_mtp_vision.ninfer` packs **three sources into one container**, which is why the
+conversion log lists `text`, `vision` and `mtp` as separate components:
+
+| component | source | what it is |
+|---|---|---|
+| `text` | `Ternary-Bonsai-2-9B-PQ2_0-MTP-Q8_0.gguf` | the 9B language model, ternary PQ2_0 weights |
+| `mtp` | the same file, `blk.32.*` | the MTP draft layer, shipped *inside* the PQ2_0-MTP file — PrismML's card says load it *instead of* the plain PQ2_0, not alongside it |
+| `vision` | `Ternary-Bonsai-2-9B-mmproj-Q8_0.gguf` | the 0.62 GB vision tower, Q8_0 |
+| config, tokenizer | `Qwen/Qwen3.5-9B` | architecture config, tokenizer, chat template |
+
+Nothing is retrained or merged with another model. It is a container-format conversion of
+PrismML's **Bonsai 2 Ternary 9B**, itself derived from **Qwen3.5-9B** with unchanged architecture.
+Converter: `ninfer-v3`, recipe `bonsai2_9b_ternary`.
+
+Geometry, read from the artifact's own `components.text.config`: 32 layers (24 linear attention,
+8 full attention), hidden 4096, intermediate 12288, 16 Q / 4 KV heads with `head_dim` 256,
+`partial_rotary_factor` 0.25 (64 of 256 dims rotated), `mrope_section` [11, 11, 10], vocabulary
+248,320 with untied embedding and LM head, context 262,144.
+
+Weights, as recorded per tensor: 162 ternary `t2_g128_fp16` (language), 5 `gguf_q8_0` (MTP),
+54 `q4_g64_fp16` + 54 `q5_g64_fp16` + 1 `q6_g64_fp16` + 2 `q8_g32_fp16` + 406 `bf16` (vision),
+48 `fp32` (norms, `ssm_a`, linear-attention state path).
+
+Download: [HuggingFace](https://huggingface.co/GYyxjsj/Ternary-Bonsai-2-9B-NInfer-v3) ·
+[model card](contrib/bonsai2-9b/MODEL_CARD.md)
+
 ## The problem
 
 The engine produces fluent-but-empty output: residual stream healthy, no NaNs, logits
